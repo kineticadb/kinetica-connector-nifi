@@ -17,6 +17,7 @@ import org.apache.nifi.annotation.behavior.WritesAttributes;
 import org.apache.nifi.annotation.documentation.CapabilityDescription;
 import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
+import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.flowfile.FlowFile;
@@ -32,10 +33,12 @@ import org.apache.nifi.serialization.record.RecordField;
 import org.apache.nifi.serialization.record.RecordSchema;
 
 import com.gpudb.BulkInserter;
+import com.gpudb.ColumnProperty;
 import com.gpudb.GPUdbException;
 import com.gpudb.Type;
 import com.gpudb.protocol.InsertRecordsRequest;
 import com.kinetica.nifi.processors.base.AbstractKineticaProcessor;
+import com.kinetica.nifi.processors.base.TableTypeCache;
 
 /**
  * NiFi processor that uses the Record API to insert data into Kinetica.
@@ -78,6 +81,9 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
 
     private static final String PROCESSOR_NAME = "PutKineticaRecord";
 
+    private static final java.time.format.DateTimeFormatter TIME_FORMAT =
+            java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+
     // ========== PROPERTY DESCRIPTORS ==========
 
     public static final PropertyDescriptor RECORD_READER = new PropertyDescriptor.Builder()
@@ -93,11 +99,12 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
             .name("Batch Size")
             .displayName("Batch Size")
             .description("Number of records to batch before flushing to Kinetica. " +
-                    "Larger batches improve throughput but use more memory.")
+                    "Larger batches improve throughput but use more memory. " +
+                    "Evaluated once, when the processor starts.")
             .required(false)
             .defaultValue("10000")
             .addValidator(StandardValidators.POSITIVE_INTEGER_VALIDATOR)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .build();
 
     public static final PropertyDescriptor PROP_UPDATE_ON_EXISTING_PK = new PropertyDescriptor.Builder()
@@ -151,7 +158,9 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
     private volatile boolean updateOnExistingPk;
     private volatile boolean skipErrors;
     private volatile boolean createTable;
-    private volatile Type kineticaType;
+
+    /** The types of the tables FlowFiles have named during this run */
+    private final TableTypeCache tableTypes = new TableTypeCache();
 
     private List<PropertyDescriptor> descriptors;
     private Set<Relationship> relationships;
@@ -160,6 +169,7 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
     protected void init(org.apache.nifi.processor.ProcessorInitializationContext context) {
         List<PropertyDescriptor> props = new ArrayList<>();
         props.addAll(getBasePropertyDescriptors());
+        props.add(1, PROP_TABLE);
         props.add(RECORD_READER);
         props.add(PROP_BATCH_SIZE);
         props.add(PROP_UPDATE_ON_EXISTING_PK);
@@ -188,13 +198,19 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
     public void onScheduled(final ProcessContext context) throws ProcessException {
         super.onScheduled(context);
 
-        batchSize = context.getProperty(PROP_BATCH_SIZE).asInteger();
+        batchSize = context.getProperty(PROP_BATCH_SIZE).evaluateAttributeExpressions().asInteger();
         updateOnExistingPk = context.getProperty(PROP_UPDATE_ON_EXISTING_PK).asBoolean();
         skipErrors = context.getProperty(PROP_SKIP_ERRORS).asBoolean();
         createTable = context.getProperty(PROP_CREATE_TABLE).asBoolean();
 
-        // Reset cached type
-        kineticaType = null;
+        tableTypes.clear();
+    }
+
+    @Override
+    @OnStopped
+    public void onStopped() {
+        tableTypes.clear();
+        super.onStopped();
     }
 
     @Override
@@ -207,6 +223,7 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
         final long startTime = System.currentTimeMillis();
         long insertedCount = 0;
         long failedCount = 0;
+        String tableName = null;
 
         final RecordReaderFactory readerFactory = context.getProperty(RECORD_READER)
                 .asControllerService(RecordReaderFactory.class);
@@ -217,8 +234,10 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
                 // Get schema from reader
                 RecordSchema schema = reader.getSchema();
 
-                // Ensure table exists and get Kinetica type
-                ensureTableExists(schema);
+                // The FlowFile's table; created from the schema on first use if allowed
+                tableName = context.getProperty(PROP_TABLE).evaluateAttributeExpressions(flowFile).getValue();
+                validateTableName(tableName);
+                final Type kineticaType = tableTypes.get(tableName, name -> resolveTableType(name, schema));
 
                 // Create bulk inserter
                 Map<String, String> insertOptions = new HashMap<>();
@@ -268,52 +287,51 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
 
             flowFile = session.putAttribute(flowFile, "kinetica.inserted.count", String.valueOf(insertedCount));
             flowFile = session.putAttribute(flowFile, "kinetica.failed.count", String.valueOf(failedCount));
-            flowFile = session.putAttribute(flowFile, "kinetica.table.name", tableName);
-            flowFile = session.putAttribute(flowFile, "kinetica.error", e.getMessage());
+            if (tableName != null) {
+                flowFile = session.putAttribute(flowFile, "kinetica.table.name", tableName);
+                // Look the table up again next time, in case it changed or was dropped
+                tableTypes.forget(tableName);
+            }
+            flowFile = session.putAttribute(flowFile, "kinetica.error", String.valueOf(e.getMessage()));
 
             session.transfer(flowFile, REL_FAILURE);
         }
     }
 
     /**
-     * Ensures the target table exists in Kinetica.
-     * If createTable is true and table doesn't exist, creates it based on the schema.
+     * Returns a table's type. If the table does not exist and Create Table If
+     * Not Exists is set, creates it from the record schema.
      */
-    private void ensureTableExists(RecordSchema schema) throws GPUdbException {
-        // Check if we already have the type cached
-        if (kineticaType != null) {
-            return;
+    private Type resolveTableType(String tableName, RecordSchema schema) throws GPUdbException {
+        if (tableExists(tableName)) {
+            return Type.fromTable(gpudb, tableName);
         }
-
-        // Check if table exists
-        boolean exists = tableExists(tableName);
-
-        if (!exists && createTable) {
-            // Create table from schema
-            kineticaType = createTypeFromSchema(schema);
-            String typeId = kineticaType.create(gpudb);
-            gpudb.createTable(tableName, typeId, new HashMap<>());
-            getLogger().info("Created table {} from record schema", tableName);
-        } else if (!exists) {
+        if (!createTable) {
             throw new GPUdbException("Table " + tableName + " does not exist and Create Table is disabled");
-        } else {
-            // Get existing table type
-            kineticaType = Type.fromTable(gpudb, tableName);
         }
+        Type type = createTypeFromSchema(schema);
+        String typeId = type.create(gpudb);
+        gpudb.createTable(tableName, typeId, new HashMap<>());
+        getLogger().info("Created table {} from record schema", tableName);
+        return type;
     }
 
     /**
      * Creates a Kinetica Type from a NiFi RecordSchema.
      */
-    private Type createTypeFromSchema(RecordSchema schema) {
+    Type createTypeFromSchema(RecordSchema schema) {
         List<Type.Column> columns = new ArrayList<>();
 
         for (RecordField field : schema.getFields()) {
-            String fieldName = field.getFieldName();
-            Class<?> javaType = mapRecordTypeToJavaType(field);
-
-            // Add column without properties (simple mapping)
-            columns.add(new Type.Column(fieldName, javaType));
+            List<String> properties = new ArrayList<>();
+            String temporalProperty = temporalColumnProperty(field);
+            if (temporalProperty != null) {
+                properties.add(temporalProperty);
+            }
+            if (field.isNullable()) {
+                properties.add(ColumnProperty.NULLABLE);
+            }
+            columns.add(new Type.Column(field.getFieldName(), mapRecordTypeToJavaType(field), properties));
         }
 
         return new Type(columns);
@@ -344,8 +362,9 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
                 return String.class;
             case "DATE":
             case "TIME":
+                return String.class; // date and time columns take ISO text
             case "TIMESTAMP":
-                return Long.class; // Store as epoch millis
+                return Long.class; // timestamp columns take epoch milliseconds
             case "ARRAY":
             case "MAP":
             case "RECORD":
@@ -353,6 +372,23 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
             default:
                 // Complex types stored as JSON string
                 return String.class;
+        }
+    }
+
+    /**
+     * Returns the Kinetica column property for a date, time or timestamp
+     * field, or null for any other field.
+     */
+    private static String temporalColumnProperty(RecordField field) {
+        switch (field.getDataType().getFieldType().name()) {
+            case "DATE":
+                return ColumnProperty.DATE;
+            case "TIME":
+                return ColumnProperty.TIME;
+            case "TIMESTAMP":
+                return ColumnProperty.TIMESTAMP;
+            default:
+                return null;
         }
     }
 
@@ -416,8 +452,12 @@ public class PutKineticaRecord extends AbstractKineticaProcessor {
             return value;
         }
 
-        // String conversions
+        // String conversions; a time is written with its seconds, which
+        // LocalTime.toString() leaves out when they are zero
         if (targetType == String.class) {
+            if (value instanceof java.time.LocalTime) {
+                return ((java.time.LocalTime) value).format(TIME_FORMAT);
+            }
             return value.toString();
         }
 

@@ -14,6 +14,7 @@ import java.util.regex.Pattern;
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.expression.ExpressionLanguageScope;
+import org.apache.nifi.migration.PropertyConfiguration;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.Relationship;
 import org.apache.nifi.processor.exception.ProcessException;
@@ -60,10 +61,11 @@ public abstract class AbstractQueryKineticaProcessor extends AbstractKineticaPro
             .name("Page Size")
             .displayName("Page Size")
             .description("Number of records to fetch per page. " +
-                    "Larger values improve throughput but use more memory.")
+                    "Larger values improve throughput but use more memory. " +
+                    "Evaluated once, when the processor starts.")
             .required(true)
             .defaultValue("10000")
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.POSITIVE_INTEGER_VALIDATOR)
             .build();
 
@@ -171,6 +173,18 @@ public abstract class AbstractQueryKineticaProcessor extends AbstractKineticaPro
      */
     protected List<PropertyDescriptor> getAdditionalPropertyDescriptors() {
         return Collections.emptyList();
+    }
+
+    /** A property earlier versions required; the SQL Query names the tables. */
+    private static final String OBSOLETE_TABLE_NAME = "Table Name";
+
+    /**
+     * Removes the "Table Name" property, which flows saved by earlier
+     * versions carry with a value; the SQL Query names the tables it reads.
+     */
+    @Override
+    public void migrateProperties(final PropertyConfiguration config) {
+        config.removeProperty(OBSOLETE_TABLE_NAME);
     }
 
     @Override

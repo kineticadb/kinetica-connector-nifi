@@ -49,13 +49,27 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
 
     // ========== GET-SPECIFIC PROPERTY DESCRIPTORS ==========
 
+    /**
+     * The monitored table. A Get processor takes no input, so its table is
+     * chosen once, when the processor starts.
+     */
+    public static final PropertyDescriptor PROP_SOURCE_TABLE = new PropertyDescriptor.Builder()
+            .name("Table Name")
+            .displayName("Table Name")
+            .description("Name of the Kinetica table to monitor. Can include schema prefix " +
+                    "(e.g., 'schema.table_name'). Evaluated once, when the processor starts.")
+            .required(true)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
+            .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
+            .build();
+
     public static final PropertyDescriptor PROP_TABLE_MONITOR_URL = new PropertyDescriptor.Builder()
             .name("Table Monitor URL")
             .displayName("Table Monitor URL")
             .description("URL of the Kinetica table monitor endpoint for ZeroMQ subscriptions. " +
-                    "Example: tcp://172.3.4.19:9002")
+                    "Example: tcp://172.3.4.19:9002. Evaluated once, when the processor starts.")
             .required(true)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 
@@ -68,6 +82,7 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
 
     // ========== SHARED STATE ==========
 
+    protected volatile String tableName;
     protected volatile Type objectType;
     protected volatile ConcurrentLinkedQueue<GenericRecord> recordQueue;
     protected volatile String tableMonitorUrl;
@@ -91,6 +106,7 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
         // Build property descriptors
         List<PropertyDescriptor> props = new ArrayList<>();
         props.addAll(getBasePropertyDescriptors());
+        props.add(1, PROP_SOURCE_TABLE);
         props.add(PROP_TABLE_MONITOR_URL);
         // Allow subclasses to add more properties
         props.addAll(getAdditionalPropertyDescriptors());
@@ -126,9 +142,12 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
     @Override
     @OnScheduled
     public void onScheduled(final ProcessContext context) throws ProcessException {
+        tableName = context.getProperty(PROP_SOURCE_TABLE).evaluateAttributeExpressions().getValue();
+        validateTableName(tableName);
+
         super.onScheduled(context);
 
-        tableMonitorUrl = context.getProperty(PROP_TABLE_MONITOR_URL).getValue();
+        tableMonitorUrl = context.getProperty(PROP_TABLE_MONITOR_URL).evaluateAttributeExpressions().getValue();
         recordQueue = new ConcurrentLinkedQueue<>();
 
         try {
@@ -159,6 +178,7 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
         }
 
         objectType = null;
+        tableName = null;
 
         super.onStopped();
     }
@@ -329,6 +349,35 @@ public abstract class AbstractGetKineticaProcessor extends AbstractKineticaProce
         }
 
         return records;
+    }
+
+    /**
+     * Removes and returns up to {@code maxRecords} queued records, oldest
+     * first. Records beyond that stay queued, in arrival order.
+     *
+     * @param maxRecords The most records to return
+     * @return The records removed from the queue; empty if none were queued
+     */
+    protected List<GenericRecord> pollRecordQueue(int maxRecords) {
+        List<GenericRecord> records = new ArrayList<>();
+
+        if (recordQueue != null) {
+            GenericRecord record;
+            while (records.size() < maxRecords && (record = recordQueue.poll()) != null) {
+                records.add(record);
+            }
+        }
+
+        return records;
+    }
+
+    /**
+     * Returns the monitored table's name.
+     *
+     * @return The table name
+     */
+    protected String getTableName() {
+        return tableName;
     }
 
     /**

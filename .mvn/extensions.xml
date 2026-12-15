@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    No build extensions are used.  This directory marks the repository root:
+    Maven sets ${maven.multiModuleProjectDirectory} to the nearest directory
+    holding .mvn/, and the root POM finds spotbugs-exclude.xml and
+    dependency-check-suppressions.xml through it, from whichever module
+    directory Maven is run.
+-->
+<extensions/>

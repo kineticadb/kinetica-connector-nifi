@@ -4,8 +4,7 @@ This project is aimed to make Kinetica both a data source and data sink for NiFi
 
 The documentation can be found at http://www.kinetica.com/docs/7.2/index.html.
 
-For changes to the connector API, please refer to CHANGELOG.md.  For changes
-to Kinetica functions, please refer to CHANGELOG-FUNCTIONS.md.
+For changes to the connector, please refer to CHANGELOG.md.
 
 ## Version 7.2
 
@@ -14,7 +13,7 @@ This version has been modernized for **NiFi 2.x** and **Java 21**.
 ### Requirements
 
 - **Java 21** or later (required for NiFi 2.x)
-- **Apache NiFi 2.0.0** or later
+- **Apache NiFi 2.7.0** or later
 - **Kinetica 7.2.x** server
 
 ### Key Changes from v7.1
@@ -60,26 +59,46 @@ export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 mvn clean package -DskipTests
 ```
 
-In order to run the tests as part of the build process, a *Kinetica* instance
-must be available:
+Without `-DskipTests`, the build runs the unit tests, which need no server.
+The integration tests also need a *Kinetica* instance, and run in the `verify`
+phase:
 
 ```bash
-mvn clean package -Dkinetica.url=http://<host>:<port> -Dkinetica.username=<user> -Dkinetica.password=<pass>
+mvn clean verify -Dkinetica.url=http://<host>:<port> -Dkinetica.username=<user> -Dkinetica.password=<pass>
 ```
 
 The NAR file will be created at `nifi-GPUdbNiFi-nar/target/nifi-GPUdbNiFi-nar-7.2.x.y.nar`
 
 ### Installing the Kinetica NiFi Connector into NiFi
 
-Copy the NAR file to your NiFi installation's `lib/` directory and restart NiFi:
+The connector is a single NAR file, `nifi-GPUdbNiFi-nar-<version>.nar`,
+attached to each release on the
+[releases page](https://github.com/kineticadb/kinetica-connector-nifi/releases).
+
+Copy the NAR into NiFi's `extensions/` directory.  NiFi loads a NAR placed
+there while it runs, without a restart, and the *Kinetica* processors then
+appear in the *Add Processor* dialog:
 
 ```bash
-cp nifi-GPUdbNiFi-nar/target/nifi-GPUdbNiFi-nar-7.2.x.y.nar $NIFI_HOME/lib/
+cp nifi-GPUdbNiFi-nar-<version>.nar $NIFI_HOME/extensions/
 ```
+
+`extensions/` is the default value of `nifi.nar.library.autoload.directory`
+in `nifi.properties`; if that property has been changed, use the directory it
+names.  The NAR can instead go in `$NIFI_HOME/lib/`, which NiFi reads only at
+startup, so NiFi must then be restarted.
+
+To upgrade, replace the old NAR with the new one and restart NiFi.
+
+A NAR built from source, as described above, is used the same way: it is
+created at `nifi-GPUdbNiFi-nar/target/nifi-GPUdbNiFi-nar-<version>.nar`.
 
 -----
 
 ## Processors
+
+This section covers the most common processors. The [user guide](docs/user-guide.md#processors)
+describes all thirteen.
 
 ### Getting Streaming Data from Kinetica to JSON or CSV Files
 
@@ -252,10 +271,20 @@ AbstractKineticaProcessor (base)
 ├── Timeout configuration
 ├── AbstractPutKineticaProcessor (Put operations)
 │   ├── PutKinetica
-│   └── PutKineticaFromFile
-└── AbstractGetKineticaProcessor (Get operations)
-    ├── GetKineticaToCSV
-    └── GetKineticaToJSON
+│   ├── PutKineticaFromFile
+│   ├── PutKineticaFromJSON
+│   └── PutKineticaFromAvro
+├── AbstractGetKineticaProcessor (Get operations)
+│   ├── GetKineticaToCSV
+│   ├── GetKineticaToJSON
+│   └── GetKineticaToAvro
+├── AbstractQueryKineticaProcessor (Query operations)
+│   ├── QueryKineticaToCSV
+│   ├── QueryKineticaToJSON
+│   └── QueryKineticaToAvro
+├── PutKineticaRecord
+├── ExecuteKineticaSQL
+└── ListKineticaTables
 ```
 
 -----

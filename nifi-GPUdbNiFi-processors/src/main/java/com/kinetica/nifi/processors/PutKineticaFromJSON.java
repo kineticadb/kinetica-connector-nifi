@@ -121,13 +121,16 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
             return;
         }
 
-        // Validate table exists
-        if (!tableExists(tableName)) {
-            if (objectType == null) {
-                throw new ProcessException(PROCESSOR_NAME + ": Table '" + tableName +
-                        "' does not exist and no schema provided to create it.");
-            }
+        // Resolve the FlowFile's table, creating it if needed
+        final TableTarget target;
+        try {
+            target = resolveTarget(context, flowFile);
+        } catch (GPUdbException | ProcessException e) {
+            getLogger().error("{}: Cannot write FlowFile {}: {}", PROCESSOR_NAME, flowFile.getId(), e.getMessage());
+            session.transfer(flowFile, REL_FAILURE);
+            return;
         }
+        final String tableName = target.getTableName();
 
         // Statistics
         int recordCount = 0;
@@ -138,8 +141,8 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
         boolean success = false;
 
         try {
-            bulkInserter = createBulkInserter();
-            Type type = getObjectType();
+            bulkInserter = createBulkInserter(target);
+            Type type = target.getType();
 
             try (InputStream inputStream = session.read(flowFile);
                  Reader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
@@ -159,7 +162,7 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
 
                         try {
                             JsonNode jsonNode = objectMapper.readTree(line);
-                            Record record = createRecordFromJson(type, jsonNode, lineNum);
+                            Record record = createRecordFromJson(target, jsonNode, lineNum);
 
                             if (record != null) {
                                 bulkInserter.insert(record);
@@ -194,7 +197,7 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
 
                             try {
                                 JsonNode jsonNode = objectMapper.readTree(parser);
-                                Record record = createRecordFromJson(type, jsonNode, recordNum);
+                                Record record = createRecordFromJson(target, jsonNode, recordNum);
 
                                 if (record != null) {
                                     bulkInserter.insert(record);
@@ -227,6 +230,7 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
 
         } catch (BulkInserter.InsertException e) {
             getLogger().error("{}: Bulk insert error: {}", PROCESSOR_NAME, e.getMessage(), e);
+            forgetTarget(target);
             success = false;
         } catch (GPUdbException e) {
             throw new ProcessException("Kinetica error: " + e.getMessage(), e);
@@ -251,7 +255,8 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
     /**
      * Creates a Kinetica Record from a JSON node.
      */
-    private Record createRecordFromJson(Type type, JsonNode jsonNode, int recordNum) {
+    private Record createRecordFromJson(TableTarget target, JsonNode jsonNode, int recordNum) {
+        Type type = target.getType();
         Record record = type.newInstance();
 
         for (Column column : type.getColumns()) {
@@ -259,7 +264,7 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
             JsonNode valueNode = jsonNode.get(columnName);
 
             try {
-                setColumnValue(record, column, valueNode);
+                setColumnValue(record, column, valueNode, target);
             } catch (Exception e) {
                 if (skipErrors) {
                     getLogger().warn("{}: Error in record {}, column '{}': {}",
@@ -277,7 +282,8 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
     /**
      * Sets a column value on a record from a JSON node.
      */
-    private void setColumnValue(Record record, Column column, JsonNode valueNode) throws GPUdbException {
+    private void setColumnValue(Record record, Column column, JsonNode valueNode, TableTarget target)
+            throws GPUdbException {
         String columnName = column.getName();
 
         // Handle null or missing values
@@ -293,7 +299,7 @@ public class PutKineticaFromJSON extends AbstractPutKineticaProcessor {
 
         if (isTimestamp) {
             String value = valueNode.asText();
-            Long timestamp = KineticaUtilities.parseDateOrTimestamp(value, dateFormat, timeZone, getLogger());
+            Long timestamp = KineticaUtilities.parseDateOrTimestamp(value, target.getDateFormat(), target.getTimeZone(), getLogger());
             if (timestamp != null) {
                 record.put(columnName, timestamp);
             } else {

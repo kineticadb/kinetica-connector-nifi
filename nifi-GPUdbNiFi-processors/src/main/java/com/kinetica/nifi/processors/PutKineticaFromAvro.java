@@ -106,13 +106,16 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
             return;
         }
 
-        // Validate table exists
-        if (!tableExists(tableName)) {
-            if (objectType == null) {
-                throw new ProcessException(PROCESSOR_NAME + ": Table '" + tableName +
-                        "' does not exist and no schema provided to create it.");
-            }
+        // Resolve the FlowFile's table, creating it if needed
+        final TableTarget target;
+        try {
+            target = resolveTarget(context, flowFile);
+        } catch (GPUdbException | ProcessException e) {
+            getLogger().error("{}: Cannot write FlowFile {}: {}", PROCESSOR_NAME, flowFile.getId(), e.getMessage());
+            session.transfer(flowFile, REL_FAILURE);
+            return;
         }
+        final String tableName = target.getTableName();
 
         // Statistics
         int recordCount = 0;
@@ -123,8 +126,8 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
         boolean success = false;
 
         try {
-            bulkInserter = createBulkInserter();
-            Type type = getObjectType();
+            bulkInserter = createBulkInserter(target);
+            Type type = target.getType();
 
             try (InputStream inputStream = session.read(flowFile)) {
                 // Create Avro reader
@@ -142,7 +145,7 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
                         GenericRecord avroRecord = dataFileStream.next();
 
                         try {
-                            Record kineticaRecord = createRecordFromAvro(type, avroRecord, recordNum);
+                            Record kineticaRecord = createRecordFromAvro(target, avroRecord, recordNum);
 
                             if (kineticaRecord != null) {
                                 bulkInserter.insert(kineticaRecord);
@@ -174,6 +177,7 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
 
         } catch (BulkInserter.InsertException e) {
             getLogger().error("{}: Bulk insert error: {}", PROCESSOR_NAME, e.getMessage(), e);
+            forgetTarget(target);
             success = false;
         } catch (GPUdbException e) {
             throw new ProcessException("Kinetica error: " + e.getMessage(), e);
@@ -198,7 +202,8 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
     /**
      * Creates a Kinetica Record from an Avro GenericRecord.
      */
-    private Record createRecordFromAvro(Type type, GenericRecord avroRecord, int recordNum) {
+    private Record createRecordFromAvro(TableTarget target, GenericRecord avroRecord, int recordNum) {
+        Type type = target.getType();
         Record record = type.newInstance();
 
         for (Column column : type.getColumns()) {
@@ -206,7 +211,7 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
             Object avroValue = avroRecord.get(columnName);
 
             try {
-                setColumnValueFromAvro(record, column, avroValue);
+                setColumnValueFromAvro(record, column, avroValue, target);
             } catch (Exception e) {
                 if (skipErrors) {
                     getLogger().warn("{}: Error in record {}, column '{}': {}",
@@ -224,7 +229,8 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
     /**
      * Sets a column value on a record from an Avro value.
      */
-    private void setColumnValueFromAvro(Record record, Column column, Object avroValue) throws GPUdbException {
+    private void setColumnValueFromAvro(Record record, Column column, Object avroValue, TableTarget target)
+            throws GPUdbException {
         String columnName = column.getName();
 
         // Handle null values
@@ -262,7 +268,7 @@ public class PutKineticaFromAvro extends AbstractPutKineticaProcessor {
                 timestamp = (Long) avroValue;
             } else {
                 String value = avroValue.toString();
-                timestamp = KineticaUtilities.parseDateOrTimestamp(value, dateFormat, timeZone, getLogger());
+                timestamp = KineticaUtilities.parseDateOrTimestamp(value, target.getDateFormat(), target.getTimeZone(), getLogger());
             }
             if (timestamp != null) {
                 record.put(columnName, timestamp);

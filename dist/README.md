@@ -4,12 +4,20 @@ This directory contains pre-built NAR files for the Kinetica NiFi Connector.
 
 ## Installation
 
-1. Copy the NAR file to your NiFi `lib/` directory:
-   ```bash
-   cp nifi-GPUdbNiFi-nar-*.nar $NIFI_HOME/lib/
-   ```
+Copy the NAR file into NiFi's `extensions/` directory.  NiFi loads a NAR
+placed there while it runs, without a restart, and the Kinetica processors
+then appear in the *Add Processor* dialog:
 
-2. Restart NiFi to load the new processors.
+```bash
+cp nifi-GPUdbNiFi-nar-<version>.nar $NIFI_HOME/extensions/
+```
+
+`extensions/` is the default value of `nifi.nar.library.autoload.directory`
+in `nifi.properties`; if that property has been changed, use the directory it
+names.  The NAR can instead go in `$NIFI_HOME/lib/`, which NiFi reads only at
+startup, so NiFi must then be restarted.
+
+To upgrade, replace the old NAR with the new one and restart NiFi.
 
 ## Building from Source
 

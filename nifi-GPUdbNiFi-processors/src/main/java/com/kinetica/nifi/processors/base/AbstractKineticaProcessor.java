@@ -2,8 +2,6 @@ package com.kinetica.nifi.processors.base;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -12,7 +10,6 @@ import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.components.PropertyValue;
 import org.apache.nifi.expression.ExpressionLanguageScope;
-import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.processor.AbstractProcessor;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.exception.ProcessException;
@@ -83,16 +80,18 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
     public static final PropertyDescriptor PROP_SERVER = new PropertyDescriptor.Builder()
             .name("Server URL")
             .displayName("Server URL")
-            .description("URL of the Kinetica server. Example: http://172.3.4.19:9191")
+            .description("URL of the Kinetica server. Example: http://172.3.4.19:9191. " +
+                    "Evaluated once, when the processor starts.")
             .required(true)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.URL_VALIDATOR)
             .build();
 
     public static final PropertyDescriptor PROP_TABLE = new PropertyDescriptor.Builder()
             .name("Table Name")
             .displayName("Table Name")
-            .description("Name of the Kinetica table. Can include schema prefix (e.g., 'schema.table_name').")
+            .description("Name of the Kinetica table. Can include schema prefix (e.g., 'schema.table_name'). " +
+                    "Evaluated against each FlowFile, so FlowFiles can be loaded into different tables.")
             .required(true)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -101,9 +100,10 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
     public static final PropertyDescriptor PROP_USERNAME = new PropertyDescriptor.Builder()
             .name("Username")
             .displayName("Username")
-            .description("Username for Kinetica authentication. Leave empty if authentication is not required.")
+            .description("Username for Kinetica authentication. Leave empty if authentication is not required. " +
+                    "Evaluated once, when the processor starts.")
             .required(false)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 
@@ -172,7 +172,6 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
             .required(false)
             .defaultValue("4")
             .addValidator(StandardValidators.POSITIVE_INTEGER_VALIDATOR)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .build();
 
     public static final PropertyDescriptor PROP_DISABLE_AUTO_DISCOVERY = new PropertyDescriptor.Builder()
@@ -218,7 +217,6 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
 
     protected volatile GPUdb gpudb;
     protected volatile WorkerList workers;
-    protected volatile String tableName;
 
     // Connection configuration (cached from properties)
     protected volatile boolean useSSL;
@@ -229,22 +227,18 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
     protected volatile boolean disableAutoDiscovery;
     protected volatile boolean disableFailover;
 
-    // Connection pool for reuse across FlowFiles with different attribute values
-    private final Map<String, GPUdb> connectionPool = new ConcurrentHashMap<>();
-    private static final int MAX_POOL_SIZE = 10;
-
     // ========== BASE PROPERTY DESCRIPTORS ==========
 
     /**
-     * Returns the base property descriptors common to all Kinetica processors.
-     * Subclasses should call this method and add their specific descriptors.
+     * Returns the connection property descriptors common to all Kinetica
+     * processors. A processor that names a table adds its own table property:
+     * {@link #PROP_TABLE} where the table is chosen per FlowFile.
      *
      * @return List of base property descriptors
      */
     protected List<PropertyDescriptor> getBasePropertyDescriptors() {
         List<PropertyDescriptor> descriptors = new ArrayList<>();
         descriptors.add(PROP_SERVER);
-        descriptors.add(PROP_TABLE);
         descriptors.add(PROP_USERNAME);
         descriptors.add(PROP_PASSWORD);
         descriptors.add(PROP_USE_SSL);
@@ -261,20 +255,16 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
 
     /**
      * Called when the processor is scheduled.
-     * Creates the GPUdb connection and validates the table name.
+     * Creates the GPUdb connection, which the processor uses for its whole run.
      *
      * <p>Subclasses should call {@code super.onScheduled(context)} at the start of their implementation.
      *
      * @param context The process context
-     * @throws ProcessException if connection fails or table name is invalid
+     * @throws ProcessException if connection fails
      */
     @OnScheduled
     public void onScheduled(final ProcessContext context) throws ProcessException {
         try {
-            // Extract and validate table name
-            tableName = context.getProperty(PROP_TABLE).evaluateAttributeExpressions().getValue();
-            validateTableName(tableName);
-
             // Cache SSL/connection configuration
             useSSL = context.getProperty(PROP_USE_SSL).asBoolean();
             bypassCertCheck = context.getProperty(PROP_SSL_BYPASS_CERT_CHECK).asBoolean();
@@ -307,21 +297,8 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
      */
     @OnStopped
     public void onStopped() {
-        // Clean up connection pool
-        for (GPUdb pooledConnection : connectionPool.values()) {
-            try {
-                // GPUdb doesn't have explicit close, but we clear the reference
-                getLogger().debug("Releasing pooled connection: {}", pooledConnection.getURL());
-            } catch (Exception e) {
-                getLogger().warn("Error releasing pooled connection: {}", e.getMessage());
-            }
-        }
-        connectionPool.clear();
-
-        // Clean up main resources
         workers = null;
         gpudb = null;
-        tableName = null;
         getLogger().debug("Kinetica processor stopped and resources cleaned up");
     }
 
@@ -341,42 +318,6 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
         String password = context.getProperty(PROP_PASSWORD).getValue();
 
         return createGPUdbConnectionWithOptions(serverUrl, username, password);
-    }
-
-    /**
-     * Creates a GPUdb connection for a specific FlowFile, evaluating expression language.
-     * This method supports per-FlowFile connection configuration.
-     *
-     * @param context The process context
-     * @param flowFile The FlowFile to evaluate expressions against
-     * @return Configured GPUdb instance (may be from pool)
-     * @throws GPUdbException if connection fails
-     */
-    protected GPUdb getConnectionForFlowFile(ProcessContext context, FlowFile flowFile) throws GPUdbException {
-        String serverUrl = context.getProperty(PROP_SERVER)
-                .evaluateAttributeExpressions(flowFile).getValue();
-        String username = context.getProperty(PROP_USERNAME)
-                .evaluateAttributeExpressions(flowFile).getValue();
-        String password = context.getProperty(PROP_PASSWORD).getValue();
-
-        // Create a cache key based on connection parameters
-        String cacheKey = serverUrl + "|" + (username != null ? username : "");
-
-        // Check pool first
-        GPUdb pooledConnection = connectionPool.get(cacheKey);
-        if (pooledConnection != null) {
-            return pooledConnection;
-        }
-
-        // Create new connection
-        GPUdb newConnection = createGPUdbConnectionWithOptions(serverUrl, username, password);
-
-        // Add to pool if not at max size
-        if (connectionPool.size() < MAX_POOL_SIZE) {
-            connectionPool.put(cacheKey, newConnection);
-        }
-
-        return newConnection;
     }
 
     /**
@@ -407,8 +348,10 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
             getLogger().warn("SSL certificate verification is disabled - not recommended for production");
         }
 
-        // Configure timeouts
-        options.setTimeout(connectionTimeout);
+        // Configure timeouts: the connect timeout also bounds the status
+        // checks made during failover; the other is the wait for a response
+        options.setServerConnectionTimeout(connectionTimeout);
+        options.setTimeout(socketTimeout);
 
         // Configure thread pool size for multi-head operations
         options.setThreadCount(connectionPoolSize);
@@ -424,9 +367,9 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
             getLogger().info("Automatic failover is disabled");
         }
 
-        getLogger().debug("Creating GPUdb connection: URL={}, SSL={}, Timeout={}ms, Threads={}, " +
-                        "AutoDiscovery={}, Failover={}",
-                serverUrl, useSSL, connectionTimeout, connectionPoolSize,
+        getLogger().debug("Creating GPUdb connection: URL={}, SSL={}, ConnectionTimeout={}ms, " +
+                        "SocketTimeout={}ms, Threads={}, AutoDiscovery={}, Failover={}",
+                serverUrl, useSSL, connectionTimeout, socketTimeout, connectionPoolSize,
                 !disableAutoDiscovery, !disableFailover);
 
         return new GPUdb(serverUrl, options);
@@ -448,15 +391,6 @@ public abstract class AbstractKineticaProcessor extends AbstractProcessor {
      */
     protected WorkerList getWorkers() {
         return workers;
-    }
-
-    /**
-     * Returns the configured table name.
-     *
-     * @return The table name
-     */
-    protected String getTableName() {
-        return tableName;
     }
 
     // ========== VALIDATION ==========

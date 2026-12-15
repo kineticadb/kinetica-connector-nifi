@@ -1,14 +1,21 @@
 package com.kinetica.nifi.processors;
 
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectWriter;
 
 import org.apache.nifi.annotation.behavior.InputRequirement;
 import org.apache.nifi.annotation.behavior.ReadsAttribute;
@@ -21,6 +28,7 @@ import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.expression.ExpressionLanguageScope;
 import org.apache.nifi.flowfile.FlowFile;
+import org.apache.nifi.migration.PropertyConfiguration;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.ProcessSession;
 import org.apache.nifi.processor.Relationship;
@@ -28,6 +36,7 @@ import org.apache.nifi.processor.exception.ProcessException;
 import org.apache.nifi.processor.util.StandardValidators;
 
 import com.gpudb.GPUdbException;
+import com.gpudb.Record;
 import com.gpudb.protocol.ExecuteSqlResponse;
 import com.kinetica.nifi.processors.base.AbstractKineticaProcessor;
 
@@ -64,12 +73,17 @@ import com.kinetica.nifi.processors.base.AbstractKineticaProcessor;
         @WritesAttribute(attribute = "kinetica.sql.affected_rows", description = "Number of rows affected by the statement"),
         @WritesAttribute(attribute = "kinetica.sql.execution_time_ms", description = "Time taken to execute the statement in milliseconds"),
         @WritesAttribute(attribute = "kinetica.sql.status", description = "Execution status: SUCCESS or ERROR"),
-        @WritesAttribute(attribute = "kinetica.sql.error", description = "Error message if execution failed")
+        @WritesAttribute(attribute = "kinetica.sql.error", description = "Error message if execution failed"),
+        @WritesAttribute(attribute = "kinetica.sql.result_count", description = "Number of rows written to the content, with 'Return Results as JSON'")
 })
 @InputRequirement(InputRequirement.Requirement.INPUT_ALLOWED)
 public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
 
     private static final String PROCESSOR_NAME = "ExecuteKineticaSQL";
+
+    static final String OBSOLETE_EXECUTION_TIMEOUT = "Execution Timeout";
+
+    private static final ObjectWriter RESULTS_WRITER = new ObjectMapper().writerWithDefaultPrettyPrinter();
 
     // ========== SQL SOURCE OPTIONS ==========
     public static final String SQL_SOURCE_PROPERTY = "Property Value";
@@ -100,17 +114,6 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 
-    public static final PropertyDescriptor PROP_EXECUTION_TIMEOUT = new PropertyDescriptor.Builder()
-            .name("Execution Timeout")
-            .displayName("Execution Timeout (seconds)")
-            .description("Maximum time in seconds to wait for SQL execution to complete. " +
-                    "Use 0 for no timeout (not recommended for long-running statements).")
-            .required(false)
-            .defaultValue("300")
-            .addValidator(StandardValidators.NON_NEGATIVE_INTEGER_VALIDATOR)
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
-            .build();
-
     public static final PropertyDescriptor PROP_FAIL_ON_ERROR = new PropertyDescriptor.Builder()
             .name("Fail on Error")
             .displayName("Fail on Error")
@@ -125,9 +128,10 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
     public static final PropertyDescriptor PROP_RETURN_RESULTS = new PropertyDescriptor.Builder()
             .name("Return Results")
             .displayName("Return Results as JSON")
-            .description("If true and the SQL returns results (e.g., SELECT, SHOW), " +
-                    "include results as JSON in the FlowFile content. " +
-                    "For large result sets, consider using Query processors instead.")
+            .description("If true and the SQL returns rows (e.g., SELECT, SHOW), " +
+                    "replace the FlowFile content with JSON holding the rows and the response's counts. " +
+                    "Rows beyond what the server returns in one response are left out, and " +
+                    "'hasMoreRecords' is true. For large result sets, use the Query processors instead.")
             .required(false)
             .defaultValue("false")
             .allowableValues("true", "false")
@@ -149,7 +153,6 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
     // ========== STATE ==========
 
     private volatile String sqlSource;
-    private volatile int executionTimeout;
     private volatile boolean failOnError;
     private volatile boolean returnResults;
 
@@ -168,10 +171,11 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
         props.add(PROP_CONNECTION_TIMEOUT);
         props.add(PROP_SOCKET_TIMEOUT);
         props.add(PROP_CONNECTION_POOL_SIZE);
+        props.add(PROP_DISABLE_AUTO_DISCOVERY);
+        props.add(PROP_DISABLE_FAILOVER);
         // Processor-specific properties
         props.add(PROP_SQL_SOURCE);
         props.add(PROP_SQL_STATEMENT);
-        props.add(PROP_EXECUTION_TIMEOUT);
         props.add(PROP_FAIL_ON_ERROR);
         props.add(PROP_RETURN_RESULTS);
         this.descriptors = Collections.unmodifiableList(props);
@@ -180,6 +184,16 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
         rels.add(REL_SUCCESS);
         rels.add(REL_FAILURE);
         this.relationships = Collections.unmodifiableSet(rels);
+    }
+
+    /**
+     * Removes the "Execution Timeout" property, which flows saved by earlier
+     * versions carry with a value; the wait for a statement's response is
+     * Socket Timeout.
+     */
+    @Override
+    public void migrateProperties(final PropertyConfiguration config) {
+        config.removeProperty(OBSOLETE_EXECUTION_TIMEOUT);
     }
 
     @Override
@@ -205,6 +219,8 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
             socketTimeout = (int) context.getProperty(PROP_SOCKET_TIMEOUT)
                     .asTimePeriod(java.util.concurrent.TimeUnit.MILLISECONDS).longValue();
             connectionPoolSize = context.getProperty(PROP_CONNECTION_POOL_SIZE).asInteger();
+            disableAutoDiscovery = context.getProperty(PROP_DISABLE_AUTO_DISCOVERY).asBoolean();
+            disableFailover = context.getProperty(PROP_DISABLE_FAILOVER).asBoolean();
 
             // Create GPUdb connection
             gpudb = createGPUdbConnection(context);
@@ -217,7 +233,6 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
 
         // Cache processor-specific settings
         sqlSource = context.getProperty(PROP_SQL_SOURCE).getValue();
-        executionTimeout = context.getProperty(PROP_EXECUTION_TIMEOUT).asInteger();
         failOnError = context.getProperty(PROP_FAIL_ON_ERROR).asBoolean();
         returnResults = context.getProperty(PROP_RETURN_RESULTS).asBoolean();
     }
@@ -286,7 +301,7 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
                         out.write(jsonResults.getBytes(StandardCharsets.UTF_8)));
                 flowFile = session.putAttribute(flowFile, "mime.type", "application/json");
                 flowFile = session.putAttribute(flowFile, "kinetica.sql.result_count",
-                        String.valueOf(response.getTotalNumberOfRecords()));
+                        String.valueOf(response.getData() != null ? response.getData().size() : 0));
             }
 
             session.transfer(flowFile, REL_SUCCESS);
@@ -350,32 +365,43 @@ public class ExecuteKineticaSQL extends AbstractKineticaProcessor {
     }
 
     /**
-     * Builds a JSON representation of query results.
+     * Builds the JSON written as FlowFile content: the response's counts, the
+     * rows it returned, and its info map. {@code hasMoreRecords} is true when
+     * the server returned fewer rows than the statement produced.
      */
-    private String buildResultsJson(ExecuteSqlResponse response) {
-        StringBuilder json = new StringBuilder();
-        json.append("{\n");
-        json.append("  \"countAffected\": ").append(response.getCountAffected()).append(",\n");
-        json.append("  \"totalRecords\": ").append(response.getTotalNumberOfRecords()).append(",\n");
-
-        // Include response info if available
-        Map<String, String> info = response.getInfo();
-        if (info != null && !info.isEmpty()) {
-            json.append("  \"info\": {\n");
-            int i = 0;
-            for (Map.Entry<String, String> entry : info.entrySet()) {
-                if (i > 0) json.append(",\n");
-                json.append("    \"").append(KineticaUtilities.escapeJson(entry.getKey()))
-                    .append("\": \"").append(KineticaUtilities.escapeJson(entry.getValue())).append("\"");
-                i++;
+    static String buildResultsJson(ExecuteSqlResponse response) throws JsonProcessingException {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        if (response.getData() != null) {
+            for (Record record : response.getData()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> column : record.getDataMap().entrySet()) {
+                    row.put(column.getKey(), toJsonValue(column.getValue()));
+                }
+                rows.add(row);
             }
-            json.append("\n  }\n");
-        } else {
-            json.append("  \"info\": {}\n");
         }
 
-        json.append("}");
-        return json.toString();
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("countAffected", response.getCountAffected());
+        json.put("totalRecords", response.getTotalNumberOfRecords());
+        json.put("hasMoreRecords", response.getHasMoreRecords());
+        json.put("records", rows);
+        json.put("info", response.getInfo() != null ? response.getInfo() : Collections.emptyMap());
+        return RESULTS_WRITER.writeValueAsString(json);
+    }
+
+    /**
+     * Converts a column value to one JSON can hold: binary columns become
+     * Base64 strings; everything else is a string, a number or null.
+     */
+    private static Object toJsonValue(Object value) {
+        if (value instanceof ByteBuffer) {
+            ByteBuffer buffer = ((ByteBuffer) value).duplicate();
+            byte[] bytes = new byte[buffer.remaining()];
+            buffer.get(bytes);
+            return Base64.getEncoder().encodeToString(bytes);
+        }
+        return value;
     }
 
     /**

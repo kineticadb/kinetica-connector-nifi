@@ -15,29 +15,45 @@
     <description>NiFi processors for Kinetica database operations</description>
 
     <dependencies>
-        <!-- Kinetica API -->
+        <!-- Kinetica API.  Also supplies Avro and Jackson, at the versions it
+             is built and tested against.  Its logging libraries are excluded:
+             NiFi provides SLF4J and its binding to every NAR. -->
         <dependency>
             <groupId>com.gpudb</groupId>
             <artifactId>gpudb-api</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.slf4j</groupId>
+                    <artifactId>slf4j-api</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>ch.qos.logback</groupId>
+                    <artifactId>logback-classic</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
-        <!-- NiFi Core -->
-        <dependency>
-            <groupId>org.apache.nifi</groupId>
-            <artifactId>nifi-api</artifactId>
-        </dependency>
+        <!-- NiFi utilities and Record API: provided by the parent NAR,
+             nifi-standard-services-api-nar (see the NAR module).  They must
+             not be bundled: a processor and the controller services it
+             references have to share one copy of each service interface.
+             nifi-utils also brings nifi-api, at the version this NiFi release
+             ships; it is not declared here so that it cannot drift from it.
+             NiFi itself provides nifi-api at runtime. -->
         <dependency>
             <groupId>org.apache.nifi</groupId>
             <artifactId>nifi-utils</artifactId>
+            <scope>provided</scope>
         </dependency>
-        <!-- NiFi Record API -->
         <dependency>
             <groupId>org.apache.nifi</groupId>
             <artifactId>nifi-record-serialization-service-api</artifactId>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.nifi</groupId>
             <artifactId>nifi-record</artifactId>
+            <scope>provided</scope>
         </dependency>
 
         <!-- Apache Commons CSV -->
@@ -46,20 +62,14 @@
             <artifactId>commons-csv</artifactId>
         </dependency>
 
-        <!-- Apache Avro -->
+        <!-- Codecs for the Avro container files PutKineticaFromAvro reads:
+             without it, a bzip2-compressed file fails with
+             NoClassDefFoundError.  gpudb-api excludes it from its Avro, as it
+             reads no container files itself. -->
         <dependency>
-            <groupId>org.apache.avro</groupId>
-            <artifactId>avro</artifactId>
-        </dependency>
-
-        <!-- Jackson for JSON processing -->
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-core</artifactId>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <scope>runtime</scope>
         </dependency>
 
         <!-- ZeroMQ for table monitoring -->
@@ -68,10 +78,11 @@
             <artifactId>jeromq</artifactId>
         </dependency>
 
-        <!-- Logging -->
+        <!-- Logging: provided by NiFi -->
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
+            <scope>provided</scope>
         </dependency>
 
         <!-- Testing -->

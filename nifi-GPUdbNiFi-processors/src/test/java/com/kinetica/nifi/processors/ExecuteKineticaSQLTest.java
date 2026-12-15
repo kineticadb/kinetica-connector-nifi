@@ -1,5 +1,6 @@
 package com.kinetica.nifi.processors;
 
+import org.apache.nifi.util.PropertyMigrationResult;
 import org.apache.nifi.util.TestRunner;
 import org.apache.nifi.util.TestRunners;
 import org.junit.Before;
@@ -80,19 +81,14 @@ public class ExecuteKineticaSQLTest {
     }
 
     @Test
-    public void testExecutionTimeoutProperty() {
+    public void testSavedExecutionTimeoutIsRemoved() {
         testRunner.setProperty(ExecuteKineticaSQL.PROP_SERVER, "http://localhost:9191");
+        testRunner.setProperty(ExecuteKineticaSQL.OBSOLETE_EXECUTION_TIMEOUT, "300");
+        testRunner.assertNotValid();
 
-        // Default timeout
-        testRunner.setProperty(ExecuteKineticaSQL.PROP_EXECUTION_TIMEOUT, "300");
-        testRunner.assertValid();
+        PropertyMigrationResult result = testRunner.migrateProperties();
 
-        // Short timeout
-        testRunner.setProperty(ExecuteKineticaSQL.PROP_EXECUTION_TIMEOUT, "30");
-        testRunner.assertValid();
-
-        // No timeout
-        testRunner.setProperty(ExecuteKineticaSQL.PROP_EXECUTION_TIMEOUT, "0");
+        assertTrue(result.getPropertiesRemoved().contains(ExecuteKineticaSQL.OBSOLETE_EXECUTION_TIMEOUT));
         testRunner.assertValid();
     }
 
@@ -137,7 +133,6 @@ public class ExecuteKineticaSQLTest {
 
         assertTrue(processor.getSupportedPropertyDescriptors().contains(ExecuteKineticaSQL.PROP_SQL_SOURCE));
         assertTrue(processor.getSupportedPropertyDescriptors().contains(ExecuteKineticaSQL.PROP_SQL_STATEMENT));
-        assertTrue(processor.getSupportedPropertyDescriptors().contains(ExecuteKineticaSQL.PROP_EXECUTION_TIMEOUT));
         assertTrue(processor.getSupportedPropertyDescriptors().contains(ExecuteKineticaSQL.PROP_FAIL_ON_ERROR));
         assertTrue(processor.getSupportedPropertyDescriptors().contains(ExecuteKineticaSQL.PROP_RETURN_RESULTS));
     }

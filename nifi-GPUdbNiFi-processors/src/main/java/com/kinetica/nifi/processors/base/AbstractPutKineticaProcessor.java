@@ -7,13 +7,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.expression.ExpressionLanguageScope;
+import org.apache.nifi.flowfile.FlowFile;
 import org.apache.nifi.processor.ProcessContext;
 import org.apache.nifi.processor.Relationship;
 import org.apache.nifi.processor.exception.ProcessException;
@@ -40,7 +40,7 @@ import java.nio.ByteBuffer;
  * writing data to Kinetica:
  * <ul>
  *   <li>Schema definition and table creation</li>
- *   <li>Thread-safe BulkInserter management</li>
+ *   <li>The table each FlowFile is written to, chosen per FlowFile</li>
  *   <li>Retry logic with exponential backoff</li>
  *   <li>Common Put processor properties (batch size, schema, collection)</li>
  *   <li>Type/schema parsing and creation</li>
@@ -57,7 +57,8 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     public static final PropertyDescriptor PROP_COLLECTION = new PropertyDescriptor.Builder()
             .name("Collection Name")
             .displayName("Collection Name")
-            .description("Name of the Kinetica collection (optional). Tables can be organized into collections.")
+            .description("Name of the Kinetica collection (optional). Tables can be organized into collections. " +
+                    "Applies when a table is created; evaluated against the FlowFile that creates it.")
             .required(false)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -68,7 +69,8 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
             .displayName("Schema Definition")
             .description("Schema of the Kinetica table. Required if table doesn't exist. " +
                     "Format: column1|type|annotations,column2|type|annotations,... " +
-                    "Example: x|Float|data,y|Float|data,TIMESTAMP|Long|data,TEXT|String|store_only|text_search")
+                    "Example: x|Float|data,y|Float|data,TIMESTAMP|Long|data,TEXT|String|store_only|text_search. " +
+                    "Evaluated against the FlowFile that creates the table.")
             .required(false)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -84,7 +86,7 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
                     "int->Integer, long->Long, float->Float, double->Double, boolean->Integer, " +
                     "string/bytes->String. Logical types: timestamp-millis->Long(timestamp), " +
                     "date->Integer(date), decimal->Double. Nullable fields (union with null) " +
-                    "are marked as nullable in Kinetica.")
+                    "are marked as nullable in Kinetica. Evaluated against the FlowFile that creates the table.")
             .required(false)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -95,10 +97,10 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
             .displayName("Batch Size")
             .description("Number of records to batch before flushing to Kinetica. " +
                     "Higher values improve throughput but use more memory. " +
-                    "Supports Expression Language.")
+                    "Evaluated once, when the processor starts.")
             .required(true)
             .defaultValue("500")
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.POSITIVE_INTEGER_VALIDATOR)
             .build();
 
@@ -126,7 +128,8 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     public static final PropertyDescriptor PROP_DATE_FORMAT = new PropertyDescriptor.Builder()
             .name("Date Format")
             .displayName("Date Format")
-            .description("Date format pattern for parsing datetime values. Example: yyyy/MM/dd HH:mm:ss")
+            .description("Date format pattern for parsing datetime values. Example: yyyy/MM/dd HH:mm:ss. " +
+                    "Evaluated against each FlowFile.")
             .required(false)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -135,7 +138,8 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     public static final PropertyDescriptor PROP_TIMEZONE = new PropertyDescriptor.Builder()
             .name("Timezone")
             .displayName("Timezone")
-            .description("Timezone for datetime values. If not set, the system default will be used. Example: EST, UTC")
+            .description("Timezone for datetime values. If not set, the system default will be used. " +
+                    "Example: EST, UTC. Evaluated against each FlowFile.")
             .required(false)
             .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
@@ -169,17 +173,12 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
 
     // ========== SHARED STATE ==========
 
-    protected volatile Type objectType;
     protected volatile boolean updateOnExistingPk;
-    protected volatile String dateFormat;
-    protected volatile String timeZone;
+    protected volatile boolean replicateTable;
     protected volatile int batchSize;
 
-    /** Lock for thread-safe BulkInserter operations */
-    private final ReentrantLock bulkInserterLock = new ReentrantLock();
-
-    /** Shared BulkInserter instance for batch operations */
-    private volatile BulkInserter<Record> sharedBulkInserter;
+    /** The types of the tables FlowFiles have named during this run */
+    private final TableTypeCache tableTypes = new TableTypeCache();
 
     private List<PropertyDescriptor> descriptors;
     private Set<Relationship> relationships;
@@ -191,6 +190,7 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
         // Build property descriptors
         List<PropertyDescriptor> props = new ArrayList<>();
         props.addAll(getBasePropertyDescriptors());
+        props.add(1, PROP_TABLE);
         props.add(PROP_COLLECTION);
         props.add(PROP_SCHEMA);
         props.add(PROP_AVRO_SCHEMA);
@@ -236,52 +236,113 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     public void onScheduled(final ProcessContext context) throws ProcessException {
         super.onScheduled(context);
 
-        // Read Put-specific configuration
+        // Read Put-specific configuration; the table and its settings are
+        // resolved per FlowFile, in resolveTarget
         updateOnExistingPk = context.getProperty(PROP_UPDATE_ON_EXISTING_PK).asBoolean();
-        dateFormat = context.getProperty(PROP_DATE_FORMAT).evaluateAttributeExpressions().getValue();
-        timeZone = context.getProperty(PROP_TIMEZONE).evaluateAttributeExpressions().getValue();
+        replicateTable = context.getProperty(PROP_REPLICATE_TABLE).asBoolean();
         batchSize = context.getProperty(PROP_BATCH_SIZE).evaluateAttributeExpressions().asInteger();
-
-        // Get or create table type
-        try {
-            if (tableExists(tableName)) {
-                getLogger().debug("Getting type from existing table: {}", tableName);
-                objectType = Type.fromTable(gpudb, tableName);
-            } else if (context.getProperty(PROP_SCHEMA).isSet()) {
-                String schemaStr = context.getProperty(PROP_SCHEMA).evaluateAttributeExpressions().getValue();
-                objectType = createTable(context, schemaStr);
-            } else if (context.getProperty(PROP_AVRO_SCHEMA).isSet()) {
-                String avroSchemaJson = context.getProperty(PROP_AVRO_SCHEMA).evaluateAttributeExpressions().getValue();
-                objectType = createTableFromAvroSchema(context, avroSchemaJson);
-            } else {
-                objectType = null;
-                getLogger().warn("Table '{}' does not exist and no schema provided", tableName);
-            }
-        } catch (GPUdbException e) {
-            throw new ProcessException("Failed to initialize table type: " + e.getMessage(), e);
-        }
+        tableTypes.clear();
     }
 
     @Override
     @OnStopped
     public void onStopped() {
-        // Flush and close the shared BulkInserter
-        bulkInserterLock.lock();
-        try {
-            if (sharedBulkInserter != null) {
-                try {
-                    sharedBulkInserter.flush();
-                } catch (GPUdbException e) {
-                    getLogger().warn("Error flushing BulkInserter during shutdown: {}", e.getMessage());
-                }
-                sharedBulkInserter = null;
-            }
-        } finally {
-            bulkInserterLock.unlock();
+        tableTypes.clear();
+        super.onStopped();
+    }
+
+    // ========== PER-FLOWFILE TABLE ==========
+
+    /**
+     * The table a FlowFile is written to, with its record type and the date
+     * settings evaluated against that FlowFile.
+     */
+    public static final class TableTarget {
+        private final String tableName;
+        private final Type type;
+        private final String dateFormat;
+        private final String timeZone;
+
+        public TableTarget(String tableName, Type type, String dateFormat, String timeZone) {
+            this.tableName = tableName;
+            this.type = type;
+            this.dateFormat = dateFormat;
+            this.timeZone = timeZone;
         }
 
-        objectType = null;
-        super.onStopped();
+        /** @return The table name */
+        public String getTableName() {
+            return tableName;
+        }
+
+        /** @return The table's record type */
+        public Type getType() {
+            return type;
+        }
+
+        /** @return The date format, or null for the default formats */
+        public String getDateFormat() {
+            return dateFormat;
+        }
+
+        /** @return The time zone, or null for the system default */
+        public String getTimeZone() {
+            return timeZone;
+        }
+    }
+
+    /**
+     * Resolves the table a FlowFile is written to: evaluates Table Name and the
+     * date settings against it, and looks up the table's type, creating the
+     * table from Schema Definition or Avro Schema the first time it is named.
+     *
+     * @param context The process context
+     * @param flowFile The FlowFile being written
+     * @return The FlowFile's table
+     * @throws ProcessException if the evaluated table name is invalid
+     * @throws GPUdbException if the table does not exist and cannot be created
+     */
+    protected TableTarget resolveTarget(ProcessContext context, FlowFile flowFile)
+            throws GPUdbException {
+        String tableName = context.getProperty(PROP_TABLE).evaluateAttributeExpressions(flowFile).getValue();
+        validateTableName(tableName);
+
+        Type type = tableTypes.get(tableName, name -> resolveTableType(context, flowFile, name));
+
+        return new TableTarget(tableName, type,
+                context.getProperty(PROP_DATE_FORMAT).evaluateAttributeExpressions(flowFile).getValue(),
+                context.getProperty(PROP_TIMEZONE).evaluateAttributeExpressions(flowFile).getValue());
+    }
+
+    /**
+     * Drops a table's cached type after a write to it failed, so the next
+     * FlowFile that names it looks it up again.
+     *
+     * @param target The table the write failed on
+     */
+    protected void forgetTarget(TableTarget target) {
+        if (target != null) {
+            tableTypes.forget(target.getTableName());
+        }
+    }
+
+    private Type resolveTableType(ProcessContext context, FlowFile flowFile, String tableName)
+            throws GPUdbException {
+        if (tableExists(tableName)) {
+            getLogger().debug("Getting type from existing table: {}", tableName);
+            return Type.fromTable(gpudb, tableName);
+        }
+
+        String collection = context.getProperty(PROP_COLLECTION).evaluateAttributeExpressions(flowFile).getValue();
+        if (context.getProperty(PROP_SCHEMA).isSet()) {
+            String schemaStr = context.getProperty(PROP_SCHEMA).evaluateAttributeExpressions(flowFile).getValue();
+            return createTable(tableName, schemaStr, collection);
+        }
+        if (context.getProperty(PROP_AVRO_SCHEMA).isSet()) {
+            String avroSchemaJson = context.getProperty(PROP_AVRO_SCHEMA).evaluateAttributeExpressions(flowFile).getValue();
+            return createTableFromAvroSchema(tableName, avroSchemaJson, collection);
+        }
+        throw new GPUdbException("Table '" + tableName + "' does not exist and no schema provided to create it");
     }
 
     // ========== TABLE CREATION ==========
@@ -289,12 +350,13 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     /**
      * Creates a new table in Kinetica based on the provided schema string.
      *
-     * @param context The process context
+     * @param tableName The table to create
      * @param schemaStr The schema definition string
+     * @param collection The collection to create it in, or null for none
      * @return The Type object representing the created table
      * @throws GPUdbException if table creation fails
      */
-    protected Type createTable(ProcessContext context, String schemaStr) throws GPUdbException {
+    protected Type createTable(String tableName, String schemaStr, String collection) throws GPUdbException {
         getLogger().info("Creating table '{}' with schema: {}", tableName, schemaStr);
 
         // Check if table already exists
@@ -310,26 +372,23 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
         // Create the type in Kinetica
         String typeId = type.create(gpudb);
 
-        // Set up table creation options
-        String collection = context.getProperty(PROP_COLLECTION).evaluateAttributeExpressions().getValue();
-        if (collection == null) {
-            collection = "";
-        }
+        createTableOfType(tableName, typeId, collection);
+        getLogger().info("Successfully created table '{}' (replicated={})", tableName, replicateTable);
+        return type;
+    }
 
-        boolean replicated = context.getProperty(PROP_REPLICATE_TABLE).asBoolean();
-
+    /**
+     * Creates a table of a registered type, in the given collection and
+     * replicated as Replicate Table says.
+     */
+    private void createTableOfType(String tableName, String typeId, String collection) throws GPUdbException {
         Map<String, String> createOptions = GPUdb.options(
-                CreateTableRequest.Options.COLLECTION_NAME, collection,
+                CreateTableRequest.Options.COLLECTION_NAME, collection != null ? collection : "",
                 CreateTableRequest.Options.IS_REPLICATED,
-                replicated ? CreateTableRequest.Options.TRUE : CreateTableRequest.Options.FALSE
+                replicateTable ? CreateTableRequest.Options.TRUE : CreateTableRequest.Options.FALSE
         );
-
-        // Create the table
         gpudb.createTable(tableName, typeId, createOptions);
         gpudb.addKnownType(typeId, RecordObject.class);
-
-        getLogger().info("Successfully created table '{}' (replicated={})", tableName, replicated);
-        return type;
     }
 
     /**
@@ -446,12 +505,14 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
      *
      * <p>Nullable fields (union types containing "null") are marked as nullable in Kinetica.
      *
-     * @param context The process context
+     * @param tableName The table to create
      * @param avroSchemaJson The Avro schema in JSON format
+     * @param collection The collection to create it in, or null for none
      * @return The Type object representing the created table
      * @throws GPUdbException if schema parsing or table creation fails
      */
-    protected Type createTableFromAvroSchema(ProcessContext context, String avroSchemaJson) throws GPUdbException {
+    protected Type createTableFromAvroSchema(String tableName, String avroSchemaJson, String collection)
+            throws GPUdbException {
         getLogger().info("Creating table '{}' from Avro schema", tableName);
 
         // Check if table already exists
@@ -476,25 +537,9 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
             // Create the type in Kinetica
             String typeId = type.create(gpudb);
 
-            // Set up table creation options
-            String collection = context.getProperty(PROP_COLLECTION).evaluateAttributeExpressions().getValue();
-            if (collection == null) {
-                collection = "";
-            }
-
-            boolean replicated = context.getProperty(PROP_REPLICATE_TABLE).asBoolean();
-
-            Map<String, String> createOptions = GPUdb.options(
-                    CreateTableRequest.Options.COLLECTION_NAME, collection,
-                    CreateTableRequest.Options.IS_REPLICATED,
-                    replicated ? CreateTableRequest.Options.TRUE : CreateTableRequest.Options.FALSE
-            );
-
-            // Create the table
-            gpudb.createTable(tableName, typeId, createOptions);
-            gpudb.addKnownType(typeId, RecordObject.class);
-
-            getLogger().info("Successfully created table '{}' from Avro schema (replicated={})", tableName, replicated);
+            createTableOfType(tableName, typeId, collection);
+            getLogger().info("Successfully created table '{}' from Avro schema (replicated={})",
+                    tableName, replicateTable);
             return type;
 
         } catch (Exception e) {
@@ -635,32 +680,19 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
     // ========== BULK INSERTER ==========
 
     /**
-     * Creates a BulkInserter for efficient batch inserts.
+     * Creates a BulkInserter for efficient batch inserts into a FlowFile's table.
      *
+     * @param target The table to insert into
      * @return Configured BulkInserter
      * @throws GPUdbException if creation fails
      */
-    protected BulkInserter<Record> createBulkInserter() throws GPUdbException {
-        if (objectType == null) {
-            throw new GPUdbException("Cannot create BulkInserter: table type is null. " +
-                    "Table must exist or schema must be provided.");
-        }
-
+    protected BulkInserter<Record> createBulkInserter(TableTarget target) throws GPUdbException {
         Map<String, String> options = GPUdb.options(
                 InsertRecordsRequest.Options.UPDATE_ON_EXISTING_PK,
                 updateOnExistingPk ? InsertRecordsRequest.Options.TRUE : InsertRecordsRequest.Options.FALSE
         );
 
-        return new BulkInserter<>(gpudb, tableName, objectType, batchSize, options, workers);
-    }
-
-    /**
-     * Returns the current table type.
-     *
-     * @return The Type object for the current table
-     */
-    protected Type getObjectType() {
-        return objectType;
+        return new BulkInserter<>(gpudb, target.getTableName(), target.getType(), batchSize, options, workers);
     }
 
     // ========== COLUMN VALUE CONVERSION ==========
@@ -674,9 +706,10 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
      * @param record The record to update
      * @param column The column metadata
      * @param value The string value to convert and set
+     * @param target The FlowFile's table, whose date settings parse timestamps
      * @return true if value was set successfully, false if parsing failed
      */
-    protected boolean setColumnValue(Record record, Column column, String value) {
+    protected boolean setColumnValue(Record record, Column column, String value, TableTarget target) {
         String columnName = column.getName();
 
         // Handle null or empty values
@@ -696,7 +729,8 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
         try {
             if (isTimestamp) {
                 // Handle timestamp values
-                Long timestamp = KineticaUtilities.parseDateOrTimestamp(trimmed, dateFormat, timeZone, getLogger());
+                Long timestamp = KineticaUtilities.parseDateOrTimestamp(trimmed,
+                        target.getDateFormat(), target.getTimeZone(), getLogger());
                 if (timestamp != null) {
                     record.put(columnName, timestamp);
                 } else {
@@ -722,79 +756,6 @@ public abstract class AbstractPutKineticaProcessor extends AbstractKineticaProce
         } catch (Exception e) {
             getLogger().error("Error setting value '{}' for column '{}': {}", value, columnName, e.getMessage());
             return false;
-        }
-    }
-
-    /**
-     * Creates a new empty record from the table type.
-     *
-     * @return A new Record instance, or null if objectType is not set
-     */
-    protected Record createEmptyRecord() {
-        if (objectType == null) {
-            getLogger().error("Object type is null, cannot create record");
-            return null;
-        }
-        return objectType.newInstance();
-    }
-
-    // ========== THREAD-SAFE BULK INSERTER ACCESS ==========
-
-    /**
-     * Gets or creates the shared BulkInserter instance in a thread-safe manner.
-     *
-     * @return The shared BulkInserter
-     * @throws GPUdbException if creation fails
-     */
-    protected BulkInserter<Record> getOrCreateBulkInserter() throws GPUdbException {
-        // Fast path: check without lock
-        BulkInserter<Record> inserter = sharedBulkInserter;
-        if (inserter != null) {
-            return inserter;
-        }
-
-        // Slow path: acquire lock and create if needed
-        bulkInserterLock.lock();
-        try {
-            // Double-check after acquiring lock
-            if (sharedBulkInserter == null) {
-                sharedBulkInserter = createBulkInserter();
-            }
-            return sharedBulkInserter;
-        } finally {
-            bulkInserterLock.unlock();
-        }
-    }
-
-    /**
-     * Inserts a record using the shared BulkInserter with thread safety.
-     *
-     * @param record The record to insert
-     * @throws GPUdbException if insertion fails
-     */
-    protected void insertRecord(Record record) throws GPUdbException {
-        BulkInserter<Record> inserter = getOrCreateBulkInserter();
-        bulkInserterLock.lock();
-        try {
-            inserter.insert(record);
-        } finally {
-            bulkInserterLock.unlock();
-        }
-    }
-
-    /**
-     * Flushes the shared BulkInserter with thread safety.
-     *
-     * @throws GPUdbException if flush fails
-     */
-    protected void flushBulkInserter() throws GPUdbException {
-        bulkInserterLock.lock();
-        try {
-            if (sharedBulkInserter != null) {
-                sharedBulkInserter.flush();
-            }
-        } finally {
-            bulkInserterLock.unlock();
         }
     }
 

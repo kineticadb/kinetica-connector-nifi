@@ -75,10 +75,11 @@ public class ListKineticaTables extends AbstractKineticaProcessor {
             .displayName("Table Name Pattern")
             .description("Pattern to match table names. Use '*' to list all tables, " +
                     "or specify a schema name to list tables in that schema (e.g., 'my_schema'). " +
-                    "Can also use wildcards like 'my_schema.sales_*'.")
+                    "Can also use wildcards like 'my_schema.sales_*'. " +
+                    "Evaluated once, when the processor starts.")
             .required(true)
             .defaultValue("*")
-            .expressionLanguageSupported(ExpressionLanguageScope.FLOWFILE_ATTRIBUTES)
+            .expressionLanguageSupported(ExpressionLanguageScope.ENVIRONMENT)
             .addValidator(StandardValidators.NON_EMPTY_VALIDATOR)
             .build();
 

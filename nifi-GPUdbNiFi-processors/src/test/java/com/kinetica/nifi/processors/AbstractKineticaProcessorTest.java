@@ -47,7 +47,9 @@ public class AbstractKineticaProcessorTest {
 
         @Override
         protected void init(org.apache.nifi.processor.ProcessorInitializationContext context) {
-            this.descriptors = Collections.unmodifiableList(getBasePropertyDescriptors());
+            List<PropertyDescriptor> props = new java.util.ArrayList<>(getBasePropertyDescriptors());
+            props.add(1, PROP_TABLE);
+            this.descriptors = Collections.unmodifiableList(props);
             Set<Relationship> rels = new HashSet<>();
             rels.add(REL_SUCCESS);
             rels.add(REL_FAILURE);

@@ -32,7 +32,6 @@ public class QueryKineticaToAvroTest {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
         testRunner.assertNotValid();
 
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.assertNotValid();
 
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
@@ -42,7 +41,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testIncludeSchemaProperty() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Include schema (default - container format)
@@ -57,7 +55,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testAvroNamespaceProperty() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Custom namespace
@@ -68,7 +65,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testPageSizeProperty() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Small page size
@@ -83,7 +79,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testMaxRecordsProperty() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Unlimited records (default)
@@ -98,7 +93,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testTypicalContainerFormatConfiguration() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY,
                 "SELECT id, name, value FROM my_table WHERE status = 'active'");
         testRunner.setProperty(QueryKineticaToAvro.PROP_INCLUDE_SCHEMA, "true");
@@ -111,7 +105,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testTypicalRawBinaryConfiguration() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM my_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_INCLUDE_SCHEMA, "false");
         testRunner.setProperty(QueryKineticaToAvro.PROP_PAGE_SIZE, "50000");
@@ -143,7 +136,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testStreamingModeProperty() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Streaming mode disabled (default)
@@ -158,7 +150,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testStreamingModeWithPagingTableTtl() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY, "SELECT * FROM test_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_USE_STREAMING, "true");
         testRunner.setProperty(QueryKineticaToAvro.PROP_PAGING_TABLE_TTL, "600");
@@ -169,7 +160,6 @@ public class QueryKineticaToAvroTest {
     @Test
     public void testComplexSqlQuery() {
         testRunner.setProperty(QueryKineticaToAvro.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToAvro.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToAvro.PROP_SQL_QUERY,
                 "SELECT t1.id, t1.name, t2.value FROM table1 t1 JOIN table2 t2 ON t1.id = t2.id WHERE t1.status = 'active' ORDER BY t1.id");
 

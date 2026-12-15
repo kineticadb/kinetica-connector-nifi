@@ -15,12 +15,15 @@
    - [PutKineticaFromFile](#putkineticafromfile)
    - [PutKineticaFromJSON](#putkineticafromjson)
    - [PutKineticaFromAvro](#putkineticafromavro)
+   - [PutKineticaRecord](#putkineticarecord)
    - [GetKineticaToCSV](#getkineticatocsv)
    - [GetKineticaToJSON](#getkineticatojson)
+   - [GetKineticaToAvro](#getkineticatoavro)
    - [QueryKineticaToCSV](#querykineticatocsv)
    - [QueryKineticaToJSON](#querykineticatojson)
    - [QueryKineticaToAvro](#querykineticatoavro)
    - [ListKineticaTables](#listkineticatables)
+   - [ExecuteKineticaSQL](#executekineticasql)
 7. [Schema Definition Format](#schema-definition-format)
 8. [Example Dataflows](#example-dataflows)
 9. [Performance Tuning](#performance-tuning)
@@ -32,9 +35,10 @@
 
 The Kinetica NiFi Connector provides a set of Apache NiFi processors for integrating with Kinetica, a high-performance analytics database. The connector enables:
 
-- **Data Ingestion**: Load data from various sources (CSV, JSON, Avro, FlowFile attributes) into Kinetica tables
+- **Data Ingestion**: Load data from various sources (CSV, JSON, Avro, FlowFile attributes, or any format a NiFi Record Reader supports) into Kinetica tables
 - **Real-time Streaming**: Monitor Kinetica tables for changes and stream new records
 - **SQL Queries**: Execute SELECT queries and export results to CSV, JSON, or Avro
+- **SQL Statements**: Run DDL and DML statements against Kinetica
 - **Table Discovery**: List and discover tables with metadata
 - **Data Lake Integration**: Export to Avro format for Spark, Hive, and other big data systems
 
@@ -69,20 +73,26 @@ The Kinetica NiFi Connector provides a set of Apache NiFi processors for integra
 
 ### Option 1: Pre-built NAR File
 
-1. Get the NAR file from the `dist/` directory: `nifi-GPUdbNiFi-nar-7.2.x.y.nar`
-2. Copy to NiFi's extensions directory:
+1. Download `nifi-GPUdbNiFi-nar-7.2.x.y.nar` from a release on the
+   [releases page](https://github.com/kineticadb/kinetica-connector-nifi/releases).
+2. Copy it into NiFi's `extensions/` directory:
    ```bash
-   cp dist/nifi-GPUdbNiFi-nar-7.2.x.y.nar $NIFI_HOME/extensions/
+   cp nifi-GPUdbNiFi-nar-7.2.x.y.nar $NIFI_HOME/extensions/
    ```
-3. Restart NiFi:
-   ```bash
-   $NIFI_HOME/bin/nifi.sh restart
-   ```
+   NiFi loads a NAR placed there while it runs, without a restart, and the
+   Kinetica processors then appear in the *Add Processor* dialog.
+
+`extensions/` is the default value of `nifi.nar.library.autoload.directory` in
+`nifi.properties`; if that property has been changed, use the directory it names.
+The NAR can instead go in `$NIFI_HOME/lib/`, which NiFi reads only at startup, so
+NiFi must then be restarted.
+
+To upgrade, replace the old NAR with the new one and restart NiFi.
 
 ### Option 2: Build from Source
 
 See [Building from Source](#building-from-source) below. The NAR file is automatically
-copied to the `dist/` directory during the build.
+copied to the `dist/` directory during the build; install it as in Option 1, step 2.
 
 ---
 
@@ -118,11 +128,12 @@ mvn clean package -DskipTests
 # Unit tests only
 mvn test
 
-# Integration tests (requires running Kinetica)
-mvn verify -pl integration-tests -Dkinetica.url=http://localhost:9191
+# Integration tests (requires running Kinetica); -am also builds the
+# processors module they test
+mvn verify -pl integration-tests -am -Dkinetica.url=http://localhost:9191
 
 # With authentication
-mvn verify -pl integration-tests \
+mvn verify -pl integration-tests -am \
   -Dkinetica.url=http://localhost:9191 \
   -Dkinetica.username=admin \
   -Dkinetica.password=yourpassword
@@ -149,18 +160,19 @@ All Kinetica processors share these connection properties:
 | Property | Required | Default | Description |
 |----------|----------|---------|-------------|
 | Server URL | Yes | - | Kinetica server URL (e.g., `http://localhost:9191`) |
-| Table Name | Yes* | - | Target table name (supports `schema.table_name` format) |
+| Table Name | Yes* | - | Table to write to or monitor (supports `schema.table_name` format) |
 | Username | No | - | Authentication username |
 | Password | No | - | Authentication password (sensitive) |
 | Use SSL/TLS | No | false | Enable secure connections |
 | Bypass SSL Certificate Check | No | false | Skip certificate validation (dev only) |
-| Connection Timeout | No | 30 sec | Maximum connection wait time |
-| Socket Timeout | No | 60 sec | Maximum socket wait time |
+| Connection Timeout | No | 30 sec | Maximum wait to connect to a server, and for a node status check during failover |
+| Socket Timeout | No | 60 sec | Maximum wait for a response to a request |
 | Connection Pool Size | No | 4 | Number of pooled connections |
 | Disable Auto Discovery | No | false | Disable automatic cluster node discovery |
 | Disable Failover | No | false | Disable automatic failover to other nodes |
 
-*Not required for ListKineticaTables processor
+*Only on the Put and Get processors; the Query processors, ListKineticaTables
+and ExecuteKineticaSQL name their tables in other properties
 
 ### Kinetica Head Node Configuration
 
@@ -176,12 +188,36 @@ This ensures all connections go through your Kinetica head node endpoint.
 
 ### Expression Language Support
 
-Most properties support NiFi Expression Language for dynamic configuration:
+A processor connects to one Kinetica cluster for its whole run, and a processor
+that takes input can write each FlowFile to a different table. Expression
+Language follows that split:
+
+- **Evaluated against each FlowFile**: on the Put processors, *Table Name*,
+  *Collection Name*, *Schema Definition*, *Avro Schema*, *Date Format* and
+  *Timezone*; on PutKineticaRecord, *Table Name*; on the Query processors,
+  *SQL Query*; on ExecuteKineticaSQL, *SQL Statement*.
+- **Evaluated once, when the processor starts**: *Server URL*, *Username*,
+  *Batch Size* and *Page Size*, and on the processors that take no input, the Get
+  processors' *Table Name* and *Table Monitor URL* and ListKineticaTables'
+  *Table Name Pattern*. These see environment variables, not FlowFile
+  attributes.
+- **Not supported**: *Password*, *Connection Pool Size* and the remaining
+  properties.
+
+Parameters (`#{...}`) work in any property. For example, to connect to a server
+named by a parameter and write each FlowFile to a daily table named from its
+attributes:
 
 ```
-Server URL: ${kinetica.server}
+Server URL: #{kinetica.server}
 Table Name: ${kinetica.table.prefix}_${now():format('yyyyMMdd')}
 ```
+
+A Put processor looks a table up the first time a FlowFile names it, and if it
+does not exist, creates it then from *Schema Definition* or *Avro Schema*,
+evaluated against that FlowFile, as is *Collection Name*. A FlowFile whose
+table name is invalid, or whose table does not exist and cannot be created, is
+routed to failure.
 
 ---
 
@@ -317,7 +353,8 @@ Reads Avro container format files with embedded schema and inserts records into 
 
 #### Input Format
 
-Avro container format with embedded schema. The schema field names should match the Kinetica table column names.
+Avro container format with embedded schema. The schema field names should match
+the Kinetica table column names.
 
 Example Avro schema:
 ```json
@@ -350,9 +387,84 @@ Example Avro schema:
 
 #### DECIMAL and ARRAY Support
 
-**DECIMAL columns**: Numeric values are automatically converted to properly scaled decimal strings based on the column's precision and scale.
+**DECIMAL columns**: Numeric values are automatically converted to properly
+scaled decimal strings based on the column's precision and scale.
 
-**ARRAY columns**: Avro arrays are converted to JSON array strings for storage in Kinetica's ARRAY columns.
+**ARRAY columns**: Avro arrays are converted to JSON array strings for storage
+in Kinetica's ARRAY columns.
+
+---
+
+### PutKineticaRecord
+
+**Purpose**: Inserts records in any format NiFi can read into a Kinetica table,
+using a Record Reader controller service.
+
+The reader, such as `JsonTreeReader`, `CSVReader` or `AvroReader`, parses the
+incoming FlowFile and supplies its schema. The target table is the common
+*Table Name* property, evaluated against each FlowFile.
+
+#### Properties
+
+| Property | Required | Default | Description |
+|----------|----------|---------|-------------|
+| Record Reader | Yes | - | Controller service that parses the incoming FlowFile |
+| Batch Size | No | 10000 | Records sent to Kinetica per request |
+| Update on Existing Primary Key | No | false | Overwrite an existing record with the same primary key; when `false`, such a record is rejected |
+| Skip Records on Error | No | false | Skip a record that fails, and continue; when `false`, the first failing record fails the FlowFile |
+| Create Table If Not Exists | No | false | Create the table from the reader's schema if it does not exist |
+
+#### Relationships
+
+- **success**: FlowFiles whose records were inserted
+- **failure**: FlowFiles that could not be read or inserted
+
+A FlowFile routed to failure may have been partly inserted: batches already sent
+to Kinetica stay in the table.
+
+#### Field Mapping
+
+Record fields are matched to table columns by name, ignoring case. A field with
+no matching column is ignored; a column with no matching field is left null,
+which a non-nullable column rejects.
+
+Values are converted to the column's type: booleans to `1` or `0`, dates, times
+and timestamps to their text form for a `string` column (dates as `YYYY-MM-DD`,
+times as `HH:MM:SS.mmm`) and to epoch milliseconds for a `long` column (a
+date-time without a time zone is read in the NiFi JVM's time zone), and other
+values through their string form where needed.
+
+#### Table Creation
+
+With *Create Table If Not Exists* set, a missing table is created from the
+reader's schema when the first FlowFile arrives:
+
+| Record Type | Kinetica Type |
+|-------------|---------------|
+| BOOLEAN, BYTE, SHORT, INT | int (booleans as 1 or 0) |
+| LONG | long |
+| FLOAT | float |
+| DOUBLE, DECIMAL | double |
+| STRING, CHAR | string |
+| DATE | string, `date` property |
+| TIME | string, `time` property |
+| TIMESTAMP | long, `timestamp` property (epoch milliseconds) |
+| ARRAY, MAP, RECORD, CHOICE | string |
+
+A column is nullable when its record field is. The table has no primary key,
+since a record schema does not name one; for a primary key, or any other column
+property, create the table beforehand, for example with
+[ExecuteKineticaSQL](#executekineticasql).
+
+#### Output Attributes
+
+| Attribute | Description |
+|-----------|-------------|
+| kinetica.inserted.count | Number of records sent for insertion |
+| kinetica.failed.count | Number of records skipped or failed |
+| kinetica.table.name | Target table |
+| kinetica.insert.time_ms | Time taken in milliseconds (success only) |
+| kinetica.error | Error message (failure only) |
 
 ---
 
@@ -406,6 +518,62 @@ Header includes column type information in Kinetica schema format.
 
 ---
 
+### GetKineticaToAvro
+
+**Purpose**: Monitors a Kinetica table for new records and outputs them as Avro.
+
+Like the other Get processors, it subscribes to a table monitor when it starts,
+and receives the records inserted from then on.
+
+#### Properties
+
+| Property | Required | Default | Description |
+|----------|----------|---------|-------------|
+| Table Monitor URL | Yes | - | ZeroMQ endpoint (e.g., `tcp://localhost:9002`) |
+| Batch Size | Yes | 100 | Most records in one output FlowFile |
+| Include Schema in Output | Yes | true | `true`: Avro container file with embedded schema; `false`: raw Avro binary records |
+
+#### Relationships
+
+- **success**: FlowFiles containing new records as Avro
+
+#### Batching
+
+Records wait in memory, in the order they arrived, until the processor runs.
+Each run writes the oldest waiting records to one FlowFile, up to *Batch Size*
+of them; the rest wait for the next run. For example, with a *Batch Size* of 100
+and 300 records waiting, three runs write three FlowFiles of 100 records each.
+After a run that wrote records, the processor runs again as soon as its
+*Run Schedule* allows, so with the default of 0 sec those three FlowFiles are
+written back to back. Records still waiting when the processor stops are
+discarded.
+
+#### Output Attributes
+
+| Attribute | Description |
+|-----------|-------------|
+| record.count | Number of records in the FlowFile |
+| mime.type | `application/avro-binary` |
+| avro.schema | JSON representation of the Avro schema, also written when the schema is not embedded |
+
+#### Type Mapping
+
+The Avro schema is generated from the table: a record named after the table,
+with dots replaced by underscores, in the namespace `com.kinetica.avro`.
+
+| Kinetica Type | Avro Type |
+|---------------|-----------|
+| Long | `long` |
+| Integer | `int` |
+| Double | `double` |
+| Float | `float` |
+| String, including date, time and decimal columns | `string` |
+| Bytes | `bytes` |
+
+A nullable column becomes a union of `null` and its type.
+
+---
+
 ### QueryKineticaToCSV
 
 **Purpose**: Executes SQL SELECT queries and outputs results as CSV.
@@ -425,7 +593,8 @@ Header includes column type information in Kinetica schema format.
 
 #### Streaming Mode
 
-Enable for queries returning >100K records. Uses Kinetica's server-side paging tables:
+Enable for queries returning >100K records. Uses Kinetica's server-side paging
+tables:
 - Avoids re-executing query for each page
 - Better memory efficiency
 - Automatic cleanup of temporary tables
@@ -462,7 +631,8 @@ ORDER BY value DESC
 
 **Purpose**: Executes SQL SELECT queries and outputs results as Avro.
 
-Generates Avro container format files with embedded schema, suitable for downstream Avro-compatible systems like Kafka, Spark, or HDFS.
+Generates Avro container format files with embedded schema, suitable for
+downstream Avro-compatible systems like Kafka, Spark, or HDFS.
 
 #### Properties
 
@@ -504,9 +674,12 @@ Generates Avro container format files with embedded schema, suitable for downstr
 
 #### DECIMAL and ARRAY Support
 
-**DECIMAL columns**: Values are exported as properly formatted decimal strings preserving precision and scale.
+**DECIMAL columns**: Values are exported as properly formatted decimal strings
+preserving precision and scale.
 
-**ARRAY columns**: Kinetica's JSON array strings are parsed and converted to typed Avro arrays. The array element type is determined from the column metadata.
+**ARRAY columns**: Kinetica's JSON array strings are parsed and converted to
+typed Avro arrays. The array element type is determined from the column
+metadata.
 
 #### Example
 
@@ -548,6 +721,88 @@ Each FlowFile includes:
 | kinetica.table.row_count | Number of rows |
 | kinetica.table.type_id | Kinetica type ID |
 | kinetica.table.type_schema | Avro schema definition |
+
+---
+
+### ExecuteKineticaSQL
+
+**Purpose**: Executes a SQL statement, such as DDL (`CREATE`, `ALTER`, `DROP`)
+or DML (`INSERT`, `UPDATE`, `DELETE`), and reports the outcome in FlowFile
+attributes.
+
+To retrieve the rows of a `SELECT`, use the Query processors. This processor
+takes the common connection properties except *Table Name*. *Socket Timeout*
+sets how long to wait for a statement's response.
+
+#### Properties
+
+| Property | Required | Default | Description |
+|----------|----------|---------|-------------|
+| SQL Source | Yes | Property Value | Where the statement comes from: `Property Value` (the SQL Statement property), `FlowFile Content`, or `FlowFile Attribute` (the `sql.statement` attribute) |
+| SQL Statement | No | - | The statement, when SQL Source is `Property Value`; supports Expression Language, evaluated against the incoming FlowFile |
+| Fail on Error | No | true | `true`: a failed statement routes to failure; `false`: it routes to success, with the error in the attributes |
+| Return Results as JSON | No | false | Replace the FlowFile content with the returned rows (see below) |
+
+#### Running With and Without Input
+
+With an incoming connection, the statement runs once for each FlowFile. Without
+one, and with SQL Source set to `Property Value`, it runs every time the
+processor is scheduled, each time in a new FlowFile, so set the *Run Schedule*
+to how often the statement should run. The `FlowFile Content` and
+`FlowFile Attribute` sources need an incoming FlowFile.
+
+#### Relationships
+
+- **success**: Statements that ran, and statements that failed when
+  *Fail on Error* is `false`
+- **failure**: Statements that failed, and FlowFiles that supplied no statement
+
+#### Output Attributes
+
+| Attribute | Description |
+|-----------|-------------|
+| kinetica.sql.status | `SUCCESS` or `ERROR` |
+| kinetica.sql.statement | The statement, truncated to 1,000 characters |
+| kinetica.sql.affected_rows | Number of rows affected (success only) |
+| kinetica.sql.execution_time_ms | Time taken in milliseconds |
+| kinetica.sql.error | Error message (`ERROR` only) |
+| kinetica.sql.result_count | Number of rows the statement returned (*Return Results as JSON* only) |
+| mime.type | `application/json` (*Return Results as JSON* only) |
+
+#### Returned Rows
+
+With *Return Results as JSON* set, a statement that returns rows replaces the
+FlowFile content with the rows and the response's counts:
+
+```json
+{
+  "countAffected" : 0,
+  "totalRecords" : 2,
+  "hasMoreRecords" : false,
+  "records" : [ {
+    "region" : "east",
+    "total" : 1250.5
+  }, {
+    "region" : "west",
+    "total" : 980.0
+  } ],
+  "info" : { }
+}
+```
+
+Binary column values are Base64 text. The server returns a limited number of
+rows in one response; when the statement produced more, `hasMoreRecords` is
+`true` and the rest are left out. For large results, use the Query processors,
+which page through them.
+
+#### Example
+
+Delete old rows, with the cutoff taken from each incoming FlowFile:
+
+```
+SQL Source: Property Value
+SQL Statement: DELETE FROM sales WHERE sale_date < '${cutoff.date}'
+```
 
 ---
 
@@ -616,9 +871,9 @@ id|Long|primary_key,title|String|data|text_search,content|String|store_only|text
 
 ## Avro Schema for Table Creation
 
-As an alternative to the pipe-delimited Schema Definition, you can use Avro JSON schemas
-to define table structure. This is useful when you already have Avro schemas from upstream
-systems like Kafka or data lakes.
+As an alternative to the pipe-delimited Schema Definition, you can use Avro JSON
+schemas to define table structure. This is useful when you already have Avro
+schemas from upstream systems like Kafka or data lakes.
 
 ### Avro Schema Example
 
@@ -654,7 +909,8 @@ systems like Kafka or data lakes.
 
 ### Nullable Fields
 
-Avro union types containing `null` are automatically marked as nullable in Kinetica:
+Avro union types containing `null` are automatically marked as nullable in
+Kinetica:
 
 ```json
 {"name": "optional_field", "type": ["null", "string"]}
@@ -664,7 +920,8 @@ This creates a nullable String column in Kinetica.
 
 ### Complex Types
 
-Complex Avro types (arrays, maps, nested records) are stored as JSON strings in Kinetica:
+Complex Avro types (arrays, maps, nested records) are stored as JSON strings in
+Kinetica:
 
 ```json
 {"name": "tags", "type": {"type": "array", "items": "string"}}
@@ -736,7 +993,8 @@ Configuration:
 ```
 
 Configuration:
-- QueryKineticaToAvro: SQL query, Avro namespace, streaming mode for large exports
+- QueryKineticaToAvro: SQL query, Avro namespace, streaming mode for large
+  exports
 - Output: Avro container files compatible with Spark, Hive, Presto
 
 ---

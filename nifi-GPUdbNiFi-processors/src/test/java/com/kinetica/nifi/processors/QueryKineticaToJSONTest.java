@@ -32,7 +32,6 @@ public class QueryKineticaToJSONTest {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
         testRunner.assertNotValid();
 
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "test_table");
         testRunner.assertNotValid();
 
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM test_table");
@@ -42,7 +41,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testJsonFormatProperty() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Array format (default)
@@ -57,7 +55,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testPrettyPrintProperty() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Pretty print disabled (default)
@@ -72,7 +69,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testPageSizeProperty() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Small page size
@@ -87,7 +83,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testMaxRecordsProperty() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Unlimited records (default)
@@ -102,7 +97,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testTypicalArrayConfiguration() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT id, name, value FROM my_table WHERE status = 'active'");
         testRunner.setProperty(QueryKineticaToJSON.PROP_JSON_FORMAT, "ARRAY");
         testRunner.setProperty(QueryKineticaToJSON.PROP_PRETTY_PRINT, "false");
@@ -114,7 +108,6 @@ public class QueryKineticaToJSONTest {
     @Test
     public void testTypicalNdjsonConfiguration() {
         testRunner.setProperty(QueryKineticaToJSON.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToJSON.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_SQL_QUERY, "SELECT * FROM my_table");
         testRunner.setProperty(QueryKineticaToJSON.PROP_JSON_FORMAT, "NDJSON");
         testRunner.setProperty(QueryKineticaToJSON.PROP_PAGE_SIZE, "50000");

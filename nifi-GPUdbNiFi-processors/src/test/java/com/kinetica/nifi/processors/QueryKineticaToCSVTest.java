@@ -32,7 +32,6 @@ public class QueryKineticaToCSVTest {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
         testRunner.assertNotValid();
 
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.assertNotValid();
 
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
@@ -42,7 +41,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testDelimiterProperty() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Comma delimiter (default)
@@ -61,7 +59,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testIncludeHeaderProperty() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Include header (default)
@@ -76,7 +73,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testQuoteCharProperty() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Double quote (default)
@@ -91,7 +87,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testPageSizeProperty() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Small page size
@@ -106,7 +101,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testMaxRecordsProperty() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "test_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT * FROM test_table");
 
         // Unlimited records (default)
@@ -121,7 +115,6 @@ public class QueryKineticaToCSVTest {
     @Test
     public void testTypicalConfiguration() {
         testRunner.setProperty(QueryKineticaToCSV.PROP_SERVER, "http://localhost:9191");
-        testRunner.setProperty(QueryKineticaToCSV.PROP_TABLE, "my_table");
         testRunner.setProperty(QueryKineticaToCSV.PROP_SQL_QUERY, "SELECT id, name, value FROM my_table WHERE status = 'active'");
         testRunner.setProperty(QueryKineticaToCSV.PROP_DELIMITER, ",");
         testRunner.setProperty(QueryKineticaToCSV.PROP_INCLUDE_HEADER, "true");

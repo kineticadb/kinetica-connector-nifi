@@ -13,7 +13,7 @@
     <properties>
         <!-- Single source of truth for the project version (CI-Friendly Versions).
              Keep in sync with the VERSION file. -->
-        <revision>7.2.0.2</revision>
+        <revision>7.2.0.3</revision>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Java 21 required for NiFi 2.x -->
@@ -22,16 +22,18 @@
         <!-- NiFi 2.x -->
         <nifi.version>2.7.0</nifi.version>
         <!-- Kinetica API version -->
-        <kinetica.version>7.2.3.19</kinetica.version>
-        <!-- Dependency versions -->
-        <avro.version>1.11.4</avro.version>
+        <kinetica.version>7.2.3.34</kinetica.version>
+        <!-- Dependency versions.  Avro and Jackson are not pinned here: they
+             come from gpudb-api, whose versions they must match.  A version
+             set here would override gpudb-api's own, in either direction. -->
+        <commons-compress.version>1.28.0</commons-compress.version>
         <commons-csv.version>1.10.0</commons-csv.version>
         <jeromq.version>0.6.0</jeromq.version>
-        <jackson.version>2.18.6</jackson.version>
-        <slf4j.version>2.0.9</slf4j.version>
+        <slf4j.version>2.0.17</slf4j.version>
         <junit.version>4.13.2</junit.version>
         <!-- Build quality tools -->
-        <pmd.version>3.21.2</pmd.version>
+        <!-- 3.22.0 or later: earlier releases run PMD 6, which rejects Java 21 -->
+        <pmd.version>3.28.0</pmd.version>
         <spotbugs.version>4.8.3.1</spotbugs.version>
         <jacoco.version>0.8.11</jacoco.version>
         <dependency-check.version>9.0.9</dependency-check.version>
@@ -45,12 +47,11 @@
 
     <dependencyManagement>
         <dependencies>
-            <!-- NiFi dependencies -->
-            <dependency>
-                <groupId>org.apache.nifi</groupId>
-                <artifactId>nifi-api</artifactId>
-                <version>${nifi.version}</version>
-            </dependency>
+            <!-- NiFi dependencies.  nifi-api is deliberately not managed: it is
+                 versioned apart from NiFi (NiFi 2.7.0 ships nifi-api 2.5.0), and
+                 the right version arrives with nifi-utils.  Importing nifi-bom
+                 instead would also pin Jackson and other libraries to NiFi's
+                 versions, overriding gpudb-api's. -->
             <dependency>
                 <groupId>org.apache.nifi</groupId>
                 <artifactId>nifi-utils</artifactId>
@@ -88,23 +89,10 @@
                 <version>${commons-csv.version}</version>
             </dependency>
 
-            <!-- Avro -->
             <dependency>
-                <groupId>org.apache.avro</groupId>
-                <artifactId>avro</artifactId>
-                <version>${avro.version}</version>
-            </dependency>
-
-            <!-- Jackson for JSON processing -->
-            <dependency>
-                <groupId>com.fasterxml.jackson.core</groupId>
-                <artifactId>jackson-databind</artifactId>
-                <version>${jackson.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.fasterxml.jackson.core</groupId>
-                <artifactId>jackson-core</artifactId>
-                <version>${jackson.version}</version>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-compress</artifactId>
+                <version>${commons-compress.version}</version>
             </dependency>
 
             <!-- ZeroMQ -->
@@ -201,7 +189,9 @@
                         <xmlOutput>true</xmlOutput>
                         <!-- Report only, don't fail build -->
                         <failOnError>false</failOnError>
-                        <excludeFilterFile>${project.basedir}/spotbugs-exclude.xml</excludeFilterFile>
+                        <!-- At the repository root, which .mvn/ marks: ${project.basedir}
+                             would name each module's own directory instead. -->
+                        <excludeFilterFile>${maven.multiModuleProjectDirectory}/spotbugs-exclude.xml</excludeFilterFile>
                     </configuration>
                 </plugin>
 
@@ -241,7 +231,8 @@
                             <format>JSON</format>
                         </formats>
                         <!-- Suppress false positives file (optional) -->
-                        <suppressionFile>${project.basedir}/dependency-check-suppressions.xml</suppressionFile>
+                        <!-- At the repository root, as for SpotBugs above -->
+                        <suppressionFile>${maven.multiModuleProjectDirectory}/dependency-check-suppressions.xml</suppressionFile>
                         <!-- Skip dev dependencies -->
                         <skipTestScope>true</skipTestScope>
                         <!-- Use NVD API (recommended for 9.x) -->

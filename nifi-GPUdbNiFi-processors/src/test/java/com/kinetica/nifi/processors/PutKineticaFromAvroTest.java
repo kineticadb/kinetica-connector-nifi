@@ -73,16 +73,14 @@ public class PutKineticaFromAvroTest {
 
     @Test
     public void testNoInputDoesNothing() {
-        // Disable expression language scope validation for this test
-        // since onScheduled runs before any FlowFile is available
-        testRunner.setValidateExpressionUsage(false);
-
         testRunner.setProperty(PutKineticaFromAvro.PROP_SERVER, "http://localhost:9191");
         testRunner.setProperty(PutKineticaFromAvro.PROP_TABLE, "test_table");
-        testRunner.setProperty(PutKineticaFromAvro.PROP_USERNAME, "admin");
-        testRunner.setProperty(PutKineticaFromAvro.PROP_PASSWORD, "Kinetica1.");
+        testRunner.setProperty(PutKineticaFromAvro.PROP_USERNAME, "user");
+        testRunner.setProperty(PutKineticaFromAvro.PROP_PASSWORD, "password");
 
-        testRunner.run();
+        // Run onTrigger only: @OnScheduled would connect to the server, and
+        // with no FlowFile queued onTrigger must return without using it.
+        testRunner.run(1, true, false);
 
         testRunner.assertTransferCount(PutKineticaFromAvro.REL_SUCCESS, 0);
         testRunner.assertTransferCount(PutKineticaFromAvro.REL_FAILURE, 0);

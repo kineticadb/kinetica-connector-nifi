@@ -1,6 +1,8 @@
 package com.kinetica.nifi.processors;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -63,20 +65,44 @@ public class PutKinetica extends AbstractPutKineticaProcessor {
 
         getLogger().debug("{}: Processing {} FlowFiles", PROCESSOR_NAME, flowFiles.size());
 
+        // Each FlowFile names its own table; group them, keeping arrival order
+        Map<String, List<FlowFile>> flowFilesByTable = new LinkedHashMap<>();
+        Map<FlowFile, TableTarget> targets = new HashMap<>();
+        for (FlowFile flowFile : flowFiles) {
+            try {
+                TableTarget target = resolveTarget(context, flowFile);
+                targets.put(flowFile, target);
+                flowFilesByTable.computeIfAbsent(target.getTableName(), t -> new ArrayList<>()).add(flowFile);
+            } catch (GPUdbException | ProcessException e) {
+                getLogger().error("{}: Cannot write FlowFile {}: {}", PROCESSOR_NAME, flowFile.getId(), e.getMessage());
+                session.transfer(flowFile, REL_FAILURE);
+            }
+        }
+
+        for (List<FlowFile> tableFlowFiles : flowFilesByTable.values()) {
+            insertIntoTable(session, tableFlowFiles, targets);
+        }
+    }
+
+    /**
+     * Inserts FlowFiles that name the same table, and routes each of them.
+     */
+    private void insertIntoTable(ProcessSession session, List<FlowFile> flowFiles, Map<FlowFile, TableTarget> targets) {
+        final TableTarget tableTarget = targets.get(flowFiles.get(0));
+        final String tableName = tableTarget.getTableName();
+
         // Track successful FlowFiles
         List<FlowFile> successes = new ArrayList<>();
-        BulkInserter<Record> bulkInserter = null;
 
         try {
-            // Create bulk inserter
-            bulkInserter = createBulkInserter();
+            BulkInserter<Record> bulkInserter = createBulkInserter(tableTarget);
 
             final long startTime = System.currentTimeMillis();
 
             // Process each FlowFile
             for (final FlowFile flowFile : flowFiles) {
                 try {
-                    Record record = createRecordFromFlowFile(flowFile);
+                    Record record = createRecordFromFlowFile(flowFile, targets.get(flowFile));
                     if (record != null) {
                         bulkInserter.insert(record);
                         successes.add(flowFile);
@@ -111,20 +137,16 @@ public class PutKinetica extends AbstractPutKineticaProcessor {
 
         } catch (BulkInserter.InsertException e) {
             getLogger().error("{}: Flush error: {}", PROCESSOR_NAME, e.getMessage(), e);
+            forgetTarget(tableTarget);
             // Transfer all FlowFiles that were added to successes to failure since flush failed
             for (FlowFile flowFile : successes) {
                 session.transfer(flowFile, REL_FAILURE);
             }
         } catch (GPUdbException e) {
             getLogger().error("{}: Failed to create bulk inserter: {}", PROCESSOR_NAME, e.getMessage(), e);
-            // Transfer all FlowFiles to failure
+            forgetTarget(tableTarget);
+            // None of these FlowFiles was routed yet
             for (FlowFile flowFile : flowFiles) {
-                if (!successes.contains(flowFile)) {
-                    session.transfer(flowFile, REL_FAILURE);
-                }
-            }
-            // Also transfer successes to failure since we couldn't insert them
-            for (FlowFile flowFile : successes) {
                 session.transfer(flowFile, REL_FAILURE);
             }
         }
@@ -134,19 +156,17 @@ public class PutKinetica extends AbstractPutKineticaProcessor {
      * Creates a Kinetica Record from FlowFile attributes.
      *
      * @param flowFile The FlowFile to read attributes from
+     * @param target The FlowFile's table
      * @return A Record populated with values from attributes, or null on error
      */
-    private Record createRecordFromFlowFile(FlowFile flowFile) {
-        Record record = createEmptyRecord();
-        if (record == null) {
-            return null;
-        }
+    private Record createRecordFromFlowFile(FlowFile flowFile, TableTarget target) {
+        Record record = target.getType().newInstance();
 
         Map<String, String> attributes = flowFile.getAttributes();
 
-        for (Column column : objectType.getColumns()) {
+        for (Column column : target.getType().getColumns()) {
             String value = attributes.get(column.getName());
-            if (!setColumnValue(record, column, value)) {
+            if (!setColumnValue(record, column, value, target)) {
                 return null;
             }
         }

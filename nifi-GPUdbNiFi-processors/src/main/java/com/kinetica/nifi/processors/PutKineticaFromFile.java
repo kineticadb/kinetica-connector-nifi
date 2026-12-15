@@ -169,13 +169,16 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
             return;
         }
 
-        // Validate table exists
-        if (!tableExists(tableName)) {
-            if (objectType == null) {
-                throw new ProcessException(PROCESSOR_NAME + ": Table '" + tableName +
-                        "' does not exist and no schema provided to create it.");
-            }
+        // Resolve the FlowFile's table, creating it if needed
+        final TableTarget target;
+        try {
+            target = resolveTarget(context, flowFile);
+        } catch (GPUdbException | ProcessException e) {
+            getLogger().error("{}: Cannot write FlowFile {}: {}", PROCESSOR_NAME, flowFile.getId(), e.getMessage());
+            session.transfer(flowFile, REL_FAILURE);
+            return;
         }
+        final String tableName = target.getTableName();
 
         // Create failure FlowFile for bad records
         FlowFile failureFlowFile = session.create(flowFile);
@@ -190,8 +193,8 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
         boolean success = false;
 
         try {
-            bulkInserter = createBulkInserter();
-            Type type = getObjectType();
+            bulkInserter = createBulkInserter(target);
+            Type type = target.getType();
             int numColumns = type.getColumnCount();
 
             // PERFORMANCE FIX: Create a single CSVParser for the entire file
@@ -225,7 +228,7 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
                         }
 
                         // Convert CSV record to Kinetica record
-                        Record record = createRecordFromCsv(type, csvRecord, recordCount);
+                        Record record = createRecordFromCsv(target, csvRecord, recordCount);
 
                         if (record != null) {
                             bulkInserter.insert(record);
@@ -258,6 +261,7 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
 
         } catch (BulkInserter.InsertException e) {
             getLogger().error("{}: Bulk insert error: {}", PROCESSOR_NAME, e.getMessage(), e);
+            forgetTarget(target);
             success = false;
         } catch (GPUdbException e) {
             throw new ProcessException("Kinetica error: " + e.getMessage(), e);
@@ -322,7 +326,8 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
     /**
      * Converts a CSV record to a Kinetica Record.
      */
-    private Record createRecordFromCsv(Type type, CSVRecord csvRecord, int recordNum) {
+    private Record createRecordFromCsv(TableTarget target, CSVRecord csvRecord, int recordNum) {
+        Type type = target.getType();
         Record record = type.newInstance();
 
         for (int i = 0; i < csvRecord.size(); i++) {
@@ -330,7 +335,7 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
             Column column = type.getColumn(i);
 
             try {
-                setColumnValueStrict(record, column, value);
+                setColumnValueStrict(record, column, value, target);
             } catch (Exception e) {
                 if (skipErrors) {
                     getLogger().warn("{}: Error in record {}, column '{}': {}",
@@ -350,7 +355,8 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
      *
      * <p>This is a stricter version than the base class method, used when skipErrors=false.
      */
-    private void setColumnValueStrict(Record record, Column column, String value) throws GPUdbException {
+    private void setColumnValueStrict(Record record, Column column, String value, TableTarget target)
+            throws GPUdbException {
         String columnName = column.getName();
 
         // Handle null or empty values
@@ -368,7 +374,7 @@ public class PutKineticaFromFile extends AbstractPutKineticaProcessor {
         boolean isTimestamp = KineticaUtilities.checkForTimeStamp(column);
 
         if (isTimestamp) {
-            Long timestamp = KineticaUtilities.parseDateOrTimestamp(trimmed, dateFormat, timeZone, getLogger());
+            Long timestamp = KineticaUtilities.parseDateOrTimestamp(trimmed, target.getDateFormat(), target.getTimeZone(), getLogger());
             if (timestamp != null) {
                 record.put(columnName, timestamp);
             } else {

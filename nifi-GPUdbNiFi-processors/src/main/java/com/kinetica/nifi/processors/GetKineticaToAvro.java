@@ -69,8 +69,8 @@ public class GetKineticaToAvro extends AbstractGetKineticaProcessor {
     public static final PropertyDescriptor PROP_BATCH_SIZE = new PropertyDescriptor.Builder()
             .name("Batch Size")
             .displayName("Batch Size")
-            .description("Number of records to batch into each FlowFile. " +
-                    "Higher values reduce FlowFile overhead but increase latency.")
+            .description("Maximum number of records in each FlowFile. Each run writes the " +
+                    "records that have arrived, up to this many; any beyond wait for the next run.")
             .required(true)
             .defaultValue("100")
             .addValidator(StandardValidators.POSITIVE_INTEGER_VALIDATOR)
@@ -126,31 +126,9 @@ public class GetKineticaToAvro extends AbstractGetKineticaProcessor {
 
     @Override
     public void onTrigger(final ProcessContext context, final ProcessSession session) throws ProcessException {
-        // Drain records from parent's queue
-        List<GenericRecord> allRecords = drainRecordQueue();
-
-        // Check if we have enough records for a batch
-        if (allRecords.size() < batchSize) {
-            // Re-add records to the queue and yield
-            if (recordQueue != null && !allRecords.isEmpty()) {
-                recordQueue.addAll(allRecords);
-            }
-            context.yield();
-            return;
-        }
-
-        // Take only batchSize records
-        List<GenericRecord> batch = new ArrayList<>(batchSize);
-        for (int i = 0; i < batchSize && i < allRecords.size(); i++) {
-            batch.add(allRecords.get(i));
-        }
-
-        // Re-add remaining records to queue
-        if (recordQueue != null && allRecords.size() > batchSize) {
-            for (int i = batchSize; i < allRecords.size(); i++) {
-                recordQueue.add(allRecords.get(i));
-            }
-        }
+        // Write whatever has arrived, up to batchSize records; the rest stay
+        // queued, in arrival order, for the next run
+        List<GenericRecord> batch = pollRecordQueue(batchSize);
 
         if (batch.isEmpty()) {
             context.yield();
